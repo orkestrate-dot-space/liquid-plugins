@@ -1,0 +1,7 @@
+{
+  "description": "Stateful notes plugin (direct Python JSON-RPC 2.0).",
+  "run": ["python3", "-u", "index.py"],
+  "state": {
+    "notes": 1
+  }
+}

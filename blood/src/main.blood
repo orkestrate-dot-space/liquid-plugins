@@ -1,0 +1,185 @@
+// The Blood that stands between a plugin's functions and the messages: decode, call, encode, on 32 tasks.
+namespace blood_support
+
+const WORKERS: u64 = 32
+
+/// A Blood string literal.
+fn literal(text: str) -> str {
+    let inside = text.replace(r#"\"#, r#"\\"#).replace(r#"""#, r#"\""#).replace(r#"$"#, r#"$$"#).replace("\n", r#"\n"#)
+    "\"$inside\""
+}
+
+fn full(name: str, f: Fn) -> str { if name.contains(".") { name.clone() } else { qualified(f.item.space, name) } }
+
+fn called(f: Fn) -> str { qualified(f.item.space, f.item.name) }
+
+/// Runs `body`, which may fail when the function does, and hands each failure's message to what is between `say`
+/// and `said`. `?;` in the body marks where it can fail.
+fn guarded(f: Fn, body: Vec<str>, say: str, said: str) -> Vec<str> {
+    if f.fails.is_empty() { return [line.replace("?;", "") for line in body] }
+    let out: Vec<str> = ["try {"]
+    for line in body { out.push("    ${line.replace("?;", "?")}") }
+    out.push("} catch {")
+    for failure in f.fails { out.push("    ${full(failure, f)} { message, .. } => ${say}message$said,") }
+    out.push("}")
+    out
+}
+
+fn indent(mut out: Vec<str>, lines: Vec<str>, by: u64) {
+    let pad = ""
+    for _ in 0..by { pad.push(" ") }
+    for line in lines { out.push("$pad$line") }
+}
+
+fn add(mut out: Vec<str>, lines: Vec<str>) { for line in lines { out.push(line.clone()) } }
+
+/// One tool: what it takes is decoded, and what it gives is encoded.
+fn tool(t: Tool) -> Vec<str> {
+    let f = t.func.clone()
+    let args: Vec<str> = []
+    for p in f.params {
+        if p.of.text == "liquid.Link" { args.push("liquid_link") }
+        else if p.of.text == "liquid.Call" { args.push("liquid_call") }
+        else if p.mode.is_empty() { args.push("liquid_input") }
+        else { args.push("${p.mode} liquid_input") }
+    }
+    let run = "${called(f)}(${std.text.join(args, ", ")})?;"
+    let returns = "()"
+    if f.returns is .Some(r) { returns = r.text.clone() }
+    let body: Vec<str> = []
+    if returns == "()" {
+        body.push(run.clone())
+        body.push(r#"liquid_link.reply(liquid_call.id, "null")"#)
+    } else {
+        body.push("let liquid_out = $run")
+        let out = if returns == "liquid.Raw" { "liquid_out.json" } else { "std.json.encode(liquid_out)" }
+        body.push("liquid_link.reply(liquid_call.id, $out)")
+    }
+    let call = guarded(f, body, "liquid_link.fail(liquid_call.id, ", ")")
+    let .Some(input) = t.input else { return call }
+    let out: Vec<str> = [
+        "match try std.json.decode<${qualified(input.item.space, input.item.name)}>(liquid_call.input) {",
+        "    .Err(bad) => liquid_link.fail(liquid_call.id, \"the input is not what ${f.item.name} takes: $$bad\"),",
+        "    .Ok(liquid_input) => {",
+    ]
+    indent(mut out, call, 8)
+    out.push("    },")
+    out.push("}")
+    out
+}
+
+fn convert(f: Fn) -> Vec<str> {
+    let moved = if f.params[0].mode == "move" { "move " } else { "" }
+    let body: Vec<str> = ["let liquid_new = ${called(f)}(${moved}liquid_old)?;", "liquid_link.reply(liquid_call.id, liquid_new)"]
+    let out: Vec<str> = ["let liquid_old = liquid_call.old()"]
+    add(mut out, guarded(f, body, "liquid_link.fail(liquid_call.id, ", ")"))
+    out
+}
+
+/// `before` or `after`. "null" leaves things as they are.
+fn joining_call(f: Fn) -> Vec<str> {
+    let args: Vec<str> = []
+    let takes = false
+    for p in f.params {
+        if p.of.text == "liquid.Link" { args.push("liquid_link") }
+        else if p.of.text == "liquid.Call" { args.push("liquid_call") }
+        else {
+            takes = true
+            args.push(if p.mode == "move" { "move liquid_joined" } else { "liquid_joined" })
+        }
+    }
+    let run = "${called(f)}(${std.text.join(args, ", ")})?;"
+    let body: Vec<str> = if f.returns is .Some(_) { ["let liquid_out = $run", "liquid_link.reply(liquid_call.id, liquid_out)"] }
+        else { [run.clone(), r#"liquid_link.reply(liquid_call.id, "null")"#] }
+    let out: Vec<str> = []
+    if takes { out.push("let liquid_joined = liquid_call.joined()") }
+    add(mut out, guarded(f, body, "liquid_link.fail(liquid_call.id, ", ")"))
+    out
+}
+
+fn branch(mut dispatch: Vec<str>, name: str, body: Vec<str>) {
+    let other = if dispatch.is_empty() { "" } else { "} else " }
+    dispatch.push("${other}if liquid_call.tool == ${literal(name)} {")
+    indent(mut dispatch, body, 4)
+}
+
+/// `services` are the plugins' C services.
+pub fn main_of(plugins: Vec<Plugin>, services: Vec<str>) -> str {
+    let dispatch: Vec<str> = []
+    for p in plugins {
+        for t in p.tools { branch(mut dispatch, t.name, tool(t)) }
+        if p.convert is .Some(f) { branch(mut dispatch, "${p.name}.convert", convert(f)) }
+        if p.before is .Some(f) { branch(mut dispatch, "${p.name}.before", joining_call(f)) }
+        if p.after is .Some(f) { branch(mut dispatch, "${p.name}.after", joining_call(f)) }
+    }
+    let unknown = r#"liquid_link.fail_code(liquid_call.id, -32601, if liquid_call.tool.ends_with(".convert") { "the plugin has no function convert()" } else { "there is no tool ${liquid_call.tool}" })"#
+    let serve: Vec<str> = []
+    if dispatch.is_empty() {
+        serve.push(unknown)
+    } else {
+        add(mut serve, dispatch)
+        serve.push("} else {")
+        serve.push("    $unknown")
+        serve.push("}")
+    }
+
+    let health: Vec<str> = []
+    let start: Vec<str> = []
+    let tools: Vec<str> = []
+    let joins: Vec<str> = []
+    for p in plugins {
+        if p.before is .Some(_) { joins.push("before") }
+        if p.after is .Some(_) { joins.push("after") }
+        if p.health is .Some(f) { add(mut health, guarded(f, ["${called(f)}()?;"], "liquid_broken = ", ".clone()")) }
+        if p.start is .Some(f) { add(mut start, guarded(f, ["${called(f)}(liquid_link)?;"], "liquid_failed = \"${p.name}.start failed: $$", "\"")) }
+        for t in p.tools { tools.push(t.json.clone()) }
+    }
+    let says = if start.is_empty() { "ready_joining" } else { "ready_starting" }
+    let ready = "liquid_link.$says(${literal("[${std.text.join(tools, ",")}]")}, ${literal(quoted_list(joins))})"
+    let provided: Vec<str> = ["std.sys.Host", "std.tasks.PoolTasks"]
+    add(mut provided, services)
+
+    let out: Vec<str> = [
+        "// Written by Liquid: the plugins' functions behind the messages in docs/languages.md.",
+        "namespace liquid_app",
+        "",
+        "pub fn main() {",
+        "    provide { ${std.text.join(provided, ", ")} } {",
+        "        let liquid_link = liquid.Link.open()",
+    ]
+    if health.is_empty() {
+        out.push("        $ready")
+    } else {
+        out.push(r#"        let liquid_broken = """#)
+        indent(mut out, health, 8)
+        out.push("        if liquid_broken.is_empty() { $ready } else { liquid_link.unready(\"the check failed: $$liquid_broken\") }")
+    }
+    let starts = !start.is_empty()
+    if starts { out.push("        let liquid_started = std.sync.Channel<u64>.new(0)") }
+    out.push("        scope {")
+    if starts {
+        out.push("            let liquid_starting = fork {")
+        out.push("                liquid_link.wait_go()")
+        out.push(r#"                let liquid_failed = """#)
+        indent(mut out, start, 16)
+        out.push("                if liquid_failed.is_empty() {")
+        out.push("                    liquid_link.started()")
+        out.push("                    std.sync.Channel.close(liquid_started)")
+        out.push("                } else { liquid_link.unready(liquid_failed) }")
+        out.push("            }")
+    }
+    out.push("            let liquid_workers = [fork {")
+    out.push("                while liquid_link.next() is .Some(liquid_call) {")
+    // A convert comes before the start; everything else waits until the plugins have set themselves up.
+    if starts { out.push(r#"                    if !liquid_call.tool.ends_with(".convert") { try { let _ = liquid_started.recv()? } catch { std.sync.ChannelClosed { .. } => () } }"#) }
+    indent(mut out, serve, 20)
+    out.push("                }")
+    out.push("            } for _ in 0..$WORKERS]")
+    out.push("            liquid_link.listen()")
+    if starts { out.push("            std.tasks.Task.join_ok(move liquid_starting)") }
+    out.push("            for liquid_worker in move liquid_workers { std.tasks.Task.join_ok(move liquid_worker) }")
+    out.push("        }")
+    if starts { out.push("        std.sync.Channel.release(move liquid_started)") }
+    add(mut out, ["        liquid_link.close()", "    }", "}", ""])
+    std.text.join(out, "\n")
+}

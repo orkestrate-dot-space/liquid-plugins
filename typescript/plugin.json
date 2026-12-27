@@ -1,0 +1,1 @@
+{ "role": "builder", "build": ["bun", "install"], "run": ["bun", "language.ts"], "match": ["index.ts", "server.ts"] }

@@ -1,0 +1,601 @@
+/// What a Liquid program talks through (JSON-RPC 2.0, protocolVersion 2). docs/languages.md lists the messages.
+/// One task reads the input (`listen`); calls wait in a channel for the tasks that take them (`next`);
+/// what a task asks Liquid for is answered into a mailbox it holds.
+namespace liquid
+
+/// Why something did not work, for the agent to read.
+pub struct Failed { pub message: str }
+
+/// JSON a tool already has as text, returned as it is.
+pub struct Raw { pub json: str }
+
+/// A stored value, as JSON text, and its revision.
+pub struct Kept { pub key: str, pub value: str, pub rev: u64 }
+
+/// A value of a state whose shape changes, for `convert`.
+pub struct Old { pub state: str, pub from: u64, pub key: str, pub value: str }
+
+/// A call of another plugin's tool that this one joins in on, for `before` and `after`. `input` and `value` are JSON text;
+/// `value` is what the tool gave, and empty in `before`.
+pub struct Joined { pub tool: str, pub input: str, pub value: str }
+
+/// One call. `from` is who made it and `input` is JSON text.
+pub struct Call { pub id: u64, pub tool: str, pub from: str, pub input: str }
+
+/// For what is asked for outside any call, such as in `start`.
+pub fn Call.none() -> Call { Call { id: 0, tool: "", from: "", input: "{}" } }
+
+/// The value a `convert` is given.
+pub fn Call.old(c: Call) -> Old {
+    let f = fields(c.input)
+    let state = f.get("state")
+    let from = f.get("from")
+    let key = f.get("key")
+    Old { state: unquote(state), from: number(from), key: unquote(key), value: f.get("value") }
+}
+
+/// What a `before` or an `after` is given.
+pub fn Call.joined(c: Call) -> Joined {
+    let f = fields(c.input)
+    let tool = f.get("tool")
+    Joined { tool: unquote(tool), input: f.get("input"), value: f.get("value") }
+}
+
+/// The answer to something sent from a mailbox. `tag` is the sender's own number for it. With `ok`,
+/// `text` is the result as JSON; without, it says why it failed.
+pub struct Answer { pub tag: u64, pub ok: bool, pub text: str, priv serial: u64 }
+
+/// A mailbox held by one task, for having several requests in progress at once.
+@derive(Copy)
+pub struct Box { priv at: u64, priv serial: u64 }
+
+/// How many mailboxes there are. More wait for a free one.
+const BOXES: u64 = 128
+
+const MOVED: str = "this call goes on in a newer version of the app"
+
+/// Standard input, one line at a time.
+struct Lines { bytes: std.bytes.Bytes, at: u64, from: u64 }
+
+pub struct Link {
+    /// A folder the program may write to. It stays across versions.
+    pub data: str
+    /// The plugin's name from `initialize`.
+    priv plugin: str
+    /// The JSON-RPC id of the `initialize` request.
+    priv init_id: u64
+    /// The JSON-RPC id of `lifecycle/activate`, when `ready_starting` was used.
+    priv activate_id: std.sync.Mutex<u64>
+    /// True when the program has no `start` function and should reply `{}` immediately on activate.
+    priv auto_activate: std.sync.Mutex<bool>
+    /// The environment, as it was at the start.
+    priv env: Map<str, str>
+    priv lines: std.sync.Mutex<Lines>
+    /// Held while a line is written. It counts the mailboxes handed out.
+    priv out: std.sync.Mutex<u64>
+    priv calls: std.sync.Channel<Call>
+    /// Closed when this is the running version, which wakes everyone who waits for that.
+    priv running: std.sync.Channel<u64>
+    priv free: std.sync.Channel<u64>
+    priv boxes: Vec<std.sync.Channel<Answer>>
+    /// Calls that went on in a newer version. Nothing more is sent for them.
+    priv moved: std.sync.Mutex<Vec<u64>>
+    /// Calls whose answer nobody wants any more, and which still run.
+    priv unwanted: std.sync.Mutex<Vec<u64>>
+    /// Request ids that came from `state/migrate` (whose null reply becomes `{drop:true}`).
+    priv migrates: std.sync.Mutex<Vec<u64>>
+}
+
+/// The next line, or `.None` at the end of the input.
+fn next_line(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        while l.at < l.bytes.len() {
+            if l.bytes.view_of()[l.at] == '\n' {
+                let line = text_of(l.bytes.view_of()[l.from..l.at])
+                l.at += 1
+                l.from = l.at
+                return .Some(line)
+            }
+            l.at += 1
+        }
+        // Drop the lines already given out, once, before reading more.
+        if l.from > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(l.bytes.view_of()[l.from..l.bytes.len()])
+            l.at = rest.len()
+            l.bytes = rest
+            l.from = 0
+        }
+        let got = try { std.sys.Stdio.read_in(mut l.bytes)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0 { break }
+    }
+    .None
+}
+
+fn text_of(bytes: [u8]) -> str {
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(bytes) }
+}
+
+/// Reads Liquid's first message (`initialize`).
+pub fn Link.open() -> Link needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let lines = Lines { bytes: std.bytes.Bytes.new(), at: 0, from: 0 }
+    let first = next_line(mut lines) ?? ""
+    let message = fields(first)
+    let init_id = number(message.get("id"))
+    let params = fields(message.get("params"))
+    let data = params.get("dataDir")
+    let plugin = params.get("plugin")
+    let free = std.sync.Channel<u64>.new(0)
+    let boxes: Vec<std.sync.Channel<Answer>> = []
+    for i in 0..BOXES {
+        boxes.push(std.sync.Channel<Answer>.new(0))
+        let _ = free.send(i)
+    }
+    let env: Map<str, str> = Map.new()
+    // Blood keeps the environment to one task, so it is read here, on the first.
+    for e in std.sys.Env.vars_bytes() { let _ = env.insert(std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of())) }
+    Link {
+        data: unquote(data),
+        plugin: unquote(plugin),
+        init_id,
+        activate_id: std.sync.Mutex.new(0u64),
+        auto_activate: std.sync.Mutex.new(true),
+        env: move env,
+        lines: std.sync.Mutex.new(move lines),
+        out: std.sync.Mutex.new(0u64),
+        calls: std.sync.Channel<Call>.new(0),
+        running: std.sync.Channel<u64>.new(0),
+        free: move free,
+        boxes: move boxes,
+        moved: std.sync.Mutex.new([]),
+        unwanted: std.sync.Mutex.new([]),
+        migrates: std.sync.Mutex.new([]),
+    }
+}
+
+/// An environment variable, as it was when the program started.
+pub fn Link.env(l: Link, name: str) -> Option<str> { l.env.lookup(name) }
+
+/// One whole line out. Lines from different tasks do not mix, and it starts on a line of its own
+/// even after a plugin printed without ending one.
+fn Link.put(l: Link, message: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let line = "\n$message\n"
+    l.out.with { mut _n =>
+        try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => std.sys.Process.exit(1) }
+    }
+}
+
+fn Link.reply_init(l: Link, tools: str, joins: str, auto: bool) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.auto_activate.with { mut a => a = auto }
+    let list = one_line(tools)
+    if !is_json(list) { return l.unready("the list of tools is not JSON") }
+    let j = one_line(joins)
+    l.put("{\"jsonrpc\":\"2.0\",\"id\":${l.init_id},\"result\":{\"protocolVersion\":2,\"capabilities\":{\"tools\":$list,\"joins\":$j}}}")
+}
+
+/// Says that calls can be taken. `tools` is a JSON array of `{"name","description","input"}`.
+pub fn Link.ready(l: Link, tools: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.reply_init(tools, "[]", true)
+}
+
+/// The same, and which of `before` and `after` the plugin has, as a JSON array.
+pub fn Link.ready_joining(l: Link, tools: str, joins: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.reply_init(tools, joins, true)
+}
+
+/// The same, for a program that says with `started` or `unready` how setting itself up went, after `wait_go`.
+pub fn Link.ready_starting(l: Link, tools: str, joins: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.reply_init(tools, joins, false)
+}
+
+/// Says that it has set itself up, so that calls can come and the version before it can stop.
+pub fn Link.started(l: Link) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let aid = 0u64
+    l.activate_id.with { mut id =>
+        aid = id
+        id = 0u64
+    }
+    if aid != 0u64 {
+        l.put("{\"jsonrpc\":\"2.0\",\"id\":$aid,\"result\":{}}")
+    }
+}
+
+/// Says that this version does not work, instead of `ready` or `started`.
+pub fn Link.unready(l: Link, why: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let target = l.init_id
+    l.activate_id.with { mut id =>
+        if id != 0u64 {
+            target = id
+            id = 0u64
+        }
+    }
+    let error = quote(why)
+    l.put("{\"jsonrpc\":\"2.0\",\"id\":$target,\"error\":{\"code\":-32603,\"message\":$error}}")
+}
+
+/// Waits until this is the running version.
+pub fn Link.wait_go(l: Link) needs { std.tasks.Tasks } {
+    try { let _ = l.running.recv()? } catch { std.sync.ChannelClosed { .. } => () }
+}
+
+/// Waits for the next call. Before `wait_go` returns, only a `convert` comes.
+pub fn Link.next(l: Link) -> Option<Call> needs { std.tasks.Tasks } {
+    try { .Some(l.calls.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+fn Link.has_moved(l: Link, id: u64) -> bool needs { std.tasks.Tasks } {
+    let found = false
+    l.moved.with { mut ids => found = ids.contains(id) }
+    found
+}
+
+fn Link.take_migrate(l: Link, id: u64) -> bool needs { std.tasks.Tasks } {
+    let found = false
+    l.migrates.with { mut ids =>
+        if ids.contains(id) {
+            found = true
+            ids.retain { n => n != id }
+        }
+    }
+    found
+}
+
+/// True once whoever made this call does not want its answer any more. Ask in a loop that takes long, and return.
+pub fn Link.stopped(l: Link, call: Call) -> bool needs { std.tasks.Tasks } {
+    let found = false
+    l.unwanted.with { mut ids => found = ids.contains(call.id) }
+    found
+}
+
+fn Link.over(l: Link, id: u64) needs { std.tasks.Tasks } {
+    l.unwanted.with { mut ids => if ids.contains(id) { ids.retain { n => n != id } } }
+}
+
+/// Sends a JSON-RPC 2.0 notification to Liquid.
+pub fn Link.notify(l: Link, method: str, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let params = one_line(json)
+    if !is_json(params) { fail Failed { message: "notification params for $method are not JSON: $params" } }
+    let m = quote(method)
+    l.put("{\"jsonrpc\":\"2.0\",\"method\":$m,\"params\":$params}")
+}
+
+/// A part of the answer to a call, before the rest is there. The tool still gives its whole answer at the end.
+pub fn Link.piece(l: Link, call: Call, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    if call.id == 0 || l.has_moved(call.id) || l.stopped(call) { return }
+    let value = one_line(json)
+    if !is_json(value) { fail Failed { message: "a piece has to be JSON, not: $value" } }
+    l.notify("notifications/progress", "{\"progressToken\":${call.id},\"value\":$value}")?
+}
+
+/// Says something to everyone who is connected, without being asked.
+pub fn Link.tell(l: Link, _call: Call, text: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let t = quote(text)
+    l.notify("notifications/message", "{\"text\":$t}")?
+}
+
+/// Broadcasts an event without waiting for subscribers.
+pub fn Link.emit(l: Link, name: str, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let n = quote(name)
+    let value = checked(json)?
+    l.notify("events/emit", "{\"name\":$n,\"value\":$value}")?
+}
+
+/// A moment where other plugins can join in: each gets the value in turn and may pass on another one. Gives the last.
+pub fn Link.hook(l: Link, call: Call, name: str, json: str) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let n = quote(name)
+    let value = checked(json)?
+    let meta = if call.id == 0 { "" } else { ",\"_meta\":{\"parentId\":${call.id}}" }
+    l.ask_rpc(call, "hooks/emit", "{\"name\":$n,\"value\":$value$meta}")?
+}
+
+pub fn Link.reply(l: Link, id: u64, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.over(id)
+    let migrate = l.take_migrate(id)
+    if l.has_moved(id) { return }
+    let value = one_line(json)
+    if !is_json(value) { return l.fail(id, "the tool gave back text that is not JSON") }
+    if migrate && value == "null" {
+        l.put("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"drop\":true}}")
+    } else {
+        l.put("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"value\":$value}}")
+    }
+}
+
+pub fn Link.fail(l: Link, id: u64, why: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.fail_code(id, -32603, why)
+}
+
+pub fn Link.fail_code(l: Link, id: u64, code: i64, why: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.over(id)
+    let _ = l.take_migrate(id)
+    if l.has_moved(id) { return }
+    let error = quote(why)
+    l.put("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$error}}")
+}
+
+/// Reads the input and hands each message to whoever waits for it. Call it once, on one task. It does
+/// not return: on shutdown or at the end of the input it ends the program.
+pub fn Link.listen(l: Link) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    l.lines.with { mut lines =>
+        while next_line(mut lines) is .Some(line) {
+            if line.is_empty() { continue }
+            let m = fields(line)
+            let method = unquote(m.get("method"))
+            if method == "shutdown" {
+                let id = m.get("id")
+                if id != "" { l.put("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}") }
+                break
+            }
+            if method == "lifecycle/activate" {
+                let aid = number(m.get("id"))
+                let auto = false
+                l.auto_activate.with { mut a => auto = a }
+                if auto {
+                    if aid != 0u64 { l.put("{\"jsonrpc\":\"2.0\",\"id\":$aid,\"result\":{}}") }
+                } else {
+                    l.activate_id.with { mut slot => slot = aid }
+                }
+                std.sync.Channel.close(l.running)
+            } else {
+                l.route(m, method, line)
+            }
+        }
+    }
+    std.sys.Process.exit(0)
+}
+
+/// Hands a request to the tasks that take calls, or a response to its mailbox.
+fn Link.route(l: Link, m: Fields, method: str, line: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let id = m.get("id")
+    if method == "tools/call" {
+        let params = fields(m.get("params"))
+        let name = unquote(params.get("name"))
+        let args = params.get("arguments")
+        let meta = fields(params.get("_meta"))
+        let from = unquote(meta.get("from"))
+        let input = if args == "" || args == "null" { "{}" } else { args }
+        let _ = l.calls.send(Call { id: number(id), tool: name, from, input })
+    } else if method == "state/migrate" {
+        let cid = number(id)
+        let params = fields(m.get("params"))
+        let st = params.get("state")
+        let fv = params.get("fromVersion")
+        let key = params.get("key")
+        let val = params.get("value")
+        l.migrates.with { mut ids => ids.push(cid) }
+        let input = "{\"state\":$st,\"from\":$fv,\"key\":$key,\"value\":$val}"
+        let _ = l.calls.send(Call { id: cid, tool: "${l.plugin}.convert", from: "", input })
+    } else if method == "notifications/cancelled" {
+        let params = fields(m.get("params"))
+        let which = params.get("requestId")
+        l.unwanted.with { mut ids => ids.push(number(which)) }
+    } else if method == "notifications/progress" {
+        ()
+    } else if address(id) is .Some((at, serial, tag)) {
+        let error = m.get("error")
+        let answer = if error == "" || error == "null" {
+            let res = m.get("result")
+            let val = fields(res).get("value")
+            Answer { tag, serial, ok: true, text: if val != "" { val } else if res == "" { "null" } else { res } }
+        } else {
+            let ef = fields(error)
+            Answer { tag, serial, ok: false, text: unquote(ef.get("message")) }
+        }
+        let _ = l.boxes[at].send(move answer)
+    } else if id != "" && id != "null" && method != "" {
+        let em = quote("unknown method: $method")
+        l.put("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":$em}}")
+    } else {
+        std.sys.Stdio.eprintln("liquid: a line that is not a message: $line")
+    }
+}
+
+/// The mailbox, serial and tag in the id `"b3.17.0"`.
+fn address(id: str) -> Option<(u64, u64, u64)> {
+    if !id.starts_with("\"b") || !id.ends_with("\"") || id.len() < 4 { return .None }
+    let inner = id[2..id.len() - 1].clone()
+    let parts = inner.split(".")
+    if parts.len() != 3 { return .None }
+    let at = number(parts[0])
+    if at >= BOXES { return .None }
+    .Some((at, number(parts[1]), number(parts[2])))
+}
+
+/// Takes a mailbox. Give it back with `release`.
+pub fn Link.mailbox(l: Link) -> Box needs { std.tasks.Tasks } {
+    let at = try { l.free.recv()? } catch { std.sync.ChannelClosed { .. } => 0u64 }
+    // Drop what arrived after the last holder gave it back.
+    while l.boxes[at].try_recv() is .Ok(_) {}
+    let serial: u64 = 0
+    l.out.with { mut n =>
+        n += 1
+        serial = n
+    }
+    Box { at, serial }
+}
+
+/// Gives a mailbox back. Answers still on their way to it are dropped.
+pub fn Link.release(l: Link, box: Box) needs { std.tasks.Tasks } {
+    let _ = l.free.send(box.at)
+}
+
+/// Sends a raw JSON-RPC 2.0 request without waiting. The answer arrives in the mailbox with this `tag`.
+pub fn Link.send_rpc(l: Link, call: Call, box: Box, tag: u64, method: str, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    if l.has_moved(call.id) { fail Failed { message: MOVED } }
+    let params = one_line(json)
+    if !is_json(params) { fail Failed { message: "what was given to $method is not JSON: $params" } }
+    let m = quote(method)
+    l.put("{\"jsonrpc\":\"2.0\",\"id\":\"b${box.at}.${box.serial}.$tag\",\"method\":$m,\"params\":$params}")
+}
+
+/// Asks a JSON-RPC 2.0 request and waits for the `result` object JSON.
+pub fn Link.ask_rpc(l: Link, call: Call, method: str, json: str) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let box = l.mailbox()
+    defer l.release(box)
+    l.send_rpc(call, box, 0, method, json)?
+    let answer = try { l.boxes[box.at].recv()? } catch {
+        std.sync.ChannelClosed { .. } => fail Failed { message: "the program is stopping, so $method was not answered" }
+    }
+    if !answer.ok { fail Failed { message: answer.text.clone() } }
+    answer.text.clone()
+}
+
+/// Asks a tool without waiting: `name` is a tool, `json` its input. The answer arrives in the mailbox with this `tag`.
+pub fn Link.send(l: Link, call: Call, box: Box, tag: u64, name: str, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let input = one_line(json)
+    if !is_json(input) { fail Failed { message: "what was given to $name is not JSON: $input" } }
+    let meta = if call.id == 0 { "" } else { ",\"_meta\":{\"parentId\":${call.id}}" }
+    let target = quote(name)
+    l.send_rpc(call, box, tag, "tools/call", "{\"name\":$target,\"arguments\":$input$meta}")?
+}
+
+/// The next answer in the mailbox, or `.None` when none came within `ns` nanoseconds.
+pub fn Link.wait(l: Link, box: Box, ns: u64) -> Option<Answer> needs { std.tasks.Tasks } {
+    while true {
+        match l.boxes[box.at].recv_timeout(ns) {
+            .Err(_) => break,
+            .Ok(answer) => if answer.serial == box.serial { return .Some(answer) },
+        }
+    }
+    .None
+}
+
+/// Asks a tool and waits for its answer value. `name` is a tool of another plugin.
+pub fn Link.ask(l: Link, call: Call, name: str, json: str) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let input = one_line(json)
+    if !is_json(input) { fail Failed { message: "what was given to $name is not JSON: $input" } }
+    let meta = if call.id == 0 { "" } else { ",\"_meta\":{\"parentId\":${call.id}}" }
+    let target = quote(name)
+    l.ask_rpc(call, "tools/call", "{\"name\":$target,\"arguments\":$input$meta}")?
+}
+
+fn kept(key: str, answer: str) -> Kept {
+    let f = fields(answer)
+    let rev = f.get("rev")
+    Kept { key: key.clone(), value: f.get("value"), rev: number(rev) }
+}
+
+/// The start of the input of a request about one key.
+fn about(state: str, key: str) -> str {
+    let s = quote(state)
+    let k = quote(key)
+    "{\"state\":$s,\"key\":$k"
+}
+
+fn checked(json: str) -> str fails { Failed } {
+    if !is_json(json) { fail Failed { message: "a stored value has to be JSON, not: $json" } }
+    json.clone()
+}
+
+pub fn Link.read(l: Link, call: Call, state: str, key: str) -> Option<Kept> needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let head = about(state, key)
+    let answer = l.ask_rpc(call, "state/read", "$head}")?
+    if answer == "null" || answer == "" { return .None }
+    .Some(kept(key, answer))
+}
+
+pub fn Link.write(l: Link, call: Call, state: str, key: str, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let head = about(state, key)
+    let value = checked(json)?
+    let _ = l.ask_rpc(call, "state/write", "$head,\"value\":$value}")?
+}
+
+/// Writes only when the value is still at `rev` (0: not there). False when it changed since it was read.
+pub fn Link.write_if(l: Link, call: Call, state: str, key: str, rev: u64, json: str) -> bool needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let head = about(state, key)
+    let value = checked(json)?
+    let answer = l.ask_rpc(call, "state/write", "$head,\"value\":$value,\"rev\":$rev}")?
+    answer == "true"
+}
+
+pub fn Link.remove(l: Link, call: Call, state: str, key: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let head = about(state, key)
+    let _ = l.ask_rpc(call, "state/write", "$head,\"remove\":true}")?
+}
+
+fn list(answer: str) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    for entry in items(answer) {
+        let f = fields(entry)
+        let key = f.get("key")
+        out.push(kept(unquote(key), entry))
+    }
+    out
+}
+
+/// The entries with any of these words in the value or the key, best match first. "Quoted words" stay together.
+pub fn Link.search(l: Link, call: Call, state: str, text: str, limit: u64) -> Vec<Kept> needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let s = quote(state)
+    let t = quote(text)
+    let answer = l.ask_rpc(call, "state/search", "{\"state\":$s,\"text\":$t,\"limit\":$limit}")?
+    list(answer)
+}
+
+/// At most `limit` entries from the key `from` on, itself included, in order of key.
+pub fn Link.after(l: Link, call: Call, state: str, from: str, limit: u64) -> Vec<Kept> needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let s = quote(state)
+    let k = quote(from)
+    let answer = l.ask_rpc(call, "state/list", "{\"state\":$s,\"from\":$k,\"limit\":$limit}")?
+    list(answer)
+}
+
+/// The last entries up to the key `to`, itself included, or of the whole state when `to` is empty. In order of key.
+pub fn Link.before(l: Link, call: Call, state: str, to: str, limit: u64) -> Vec<Kept> needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let s = quote(state)
+    let k = quote(to)
+    let end = if to == "" { "" } else { "\"to\":$k," }
+    let answer = l.ask_rpc(call, "state/list", "{\"state\":$s,$end\"limit\":$limit,\"last\":true}")?
+    list(answer)
+}
+
+/// Every entry of a state, in order of key.
+pub fn Link.all(l: Link, call: Call, state: str) -> Vec<Kept> needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let s = quote(state)
+    let answer = l.ask_rpc(call, "state/list", "{\"state\":$s}")?
+    list(answer)
+}
+
+/// The result of a step that has finished, or `.None`: do it now, then `did`. When a newer version of
+/// the app goes on with this call, it fails, and nothing more is sent for the call.
+pub fn Link.step(l: Link, call: Call, name: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let n = quote(name)
+    let meta = if call.id == 0 { "" } else { ",\"_meta\":{\"parentId\":${call.id}}" }
+    let answer = l.ask_rpc(call, "job/step", "{\"name\":$n$meta}")?
+    let f = fields(answer)
+    if f.get("moved") == "true" {
+        l.moved.with { mut ids => ids.push(call.id) }
+        fail Failed { message: MOVED }
+    }
+    if f.get("done") != "true" { return .None }
+    .Some(f.get("value"))
+}
+
+pub fn Link.did(l: Link, call: Call, name: str, json: str) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let n = quote(name)
+    let value = checked(json)?
+    let meta = if call.id == 0 { "" } else { ",\"_meta\":{\"parentId\":${call.id}}" }
+    let _ = l.ask_rpc(call, "job/complete", "{\"name\":$n,\"value\":$value$meta}")?
+}
+
+/// Frees the channels. `listen` ends the program before this is reached, but a `main` of your own has
+/// to end with it.
+pub fn Link.close(move l: Link) {
+    let Link { lines, out, calls, running, free, boxes, moved, unwanted, migrates, activate_id, auto_activate, .. } = move l
+    let _ = std.sync.Mutex.into_inner(move lines)
+    let _ = std.sync.Mutex.into_inner(move out)
+    let _ = std.sync.Mutex.into_inner(move moved)
+    let _ = std.sync.Mutex.into_inner(move unwanted)
+    let _ = std.sync.Mutex.into_inner(move migrates)
+    let _ = std.sync.Mutex.into_inner(move activate_id)
+    let _ = std.sync.Mutex.into_inner(move auto_activate)
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move running)
+    std.sync.Channel.release(move free)
+    for box in move boxes { std.sync.Channel.release(move box) }
+}
+
+test "the address comes back from the id" {
+    assert address("\"b7.12.3\"") == .Some((7, 12, 3))
+    assert address("\"b128.1.0\"") is .None
+    assert address("7") is .None
+}

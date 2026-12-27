@@ -1,0 +1,6 @@
+{
+  "description": "Stateful notes plugin (TypeScript).",
+  "state": {
+    "notes": 1
+  }
+}

@@ -1,0 +1,361 @@
+// What the functions of a plugin's server.blood are to Liquid: tools with a JSON Schema, and the three hooks.
+namespace blood_support
+
+/// A function that is a tool, with the struct it takes, when it takes one, and the JSON that describes it.
+pub struct Tool { pub name: str, pub json: str, pub func: Fn, pub input: Option<Struct> }
+
+pub struct Plugin { pub name: str, pub tools: Vec<Tool>, pub health: Option<Fn>, pub start: Option<Fn>, pub convert: Option<Fn>, pub before: Option<Fn>, pub after: Option<Fn> }
+
+/// Every struct and enum a plugin can name, by its full name.
+pub struct Types { pub all: Vec<Decl>, pub named: Map<str, u64> }
+
+fn Types.add(mut types: Types, move d: Decl) {
+    let name = match d {
+        .Record(s) => qualified(s.item.space, s.item.name),
+        .Choice(e) => qualified(e.item.space, e.item.name),
+        .Function(_) => return,
+    }
+    types.named.insert(name, types.all.len())
+    types.all.push(d)
+}
+
+fn Types.find(types: Types, name: str, space: str) -> Option<u64> {
+    if types.named.lookup("$space.$name") is .Some(i) { return .Some(i) }
+    types.named.lookup(name)
+}
+
+fn Types.record(types: Types, name: str, space: str) -> Option<Struct> {
+    let .Some(i) = types.find(name, space) else { return .None }
+    match types.all[i] {
+        .Record(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+fn qualified(space: str, name: str) -> str { if space.is_empty() { name.clone() } else { "$space.$name" } }
+
+fn at(item: Item) -> str { "${item.file}:${item.line}" }
+
+/// `server` is what server.blood declares.
+pub fn served(plugin: str, server: Vec<Decl>, types: Types) -> Plugin fails { Refusal } {
+    let out = Plugin { name: plugin.clone(), tools: [], health: .None, start: .None, convert: .None, before: .None, after: .None }
+    let seen: Set<str> = Set.new()
+    for d in server {
+        match d {
+            .Function(f) => if f.item.public && !f.method {
+                if !seen.insert(f.item.name.clone()) { fail Refusal { message: "${at(f.item)}: there are two functions named ${f.item.name}; a tool needs its own name" } }
+                if f.generic { fail Refusal { message: "${at(f.item)}: ${f.item.name} is generic, and Liquid cannot know what to call it with. Give it real types, or move it to another file of the package" } }
+                check_rows(f, types)?
+                let name = f.item.name.clone()
+                if name == "health" || name == "start" || name == "convert" || name == "before" || name == "after" {
+                    check_hook(f)?
+                    if name == "health" { out.health = .Some(f.clone()) }
+                    else if name == "start" { out.start = .Some(f.clone()) }
+                    else if name == "convert" { out.convert = .Some(f.clone()) }
+                    else if name == "before" { out.before = .Some(f.clone()) }
+                    else { out.after = .Some(f.clone()) }
+                } else {
+                    out.tools.push(tool_of(plugin, f, types)?)
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+fn tool_of(plugin: str, f: Fn, types: Types) -> Tool fails { Refusal } {
+    let input = input_of(f, types)?
+    let schema = r#"{"type":"object","properties":{}}"#
+    if input is .Some(s) { schema = object(s, types, []).json() }
+    let name = "$plugin.${f.item.name}"
+    let json = "{\"name\":${quoted(name)},\"description\":${quoted(f.item.doc)},\"input\":$schema}"
+    Tool { name, json, func: f.clone(), input }
+}
+
+/// Services that Blood keeps to one task, while tools and `start` run on others.
+fn one_task(name: str) -> bool {
+    name == "std.sys.Env" || name == "std.sys.Signals" || name == "std.sys.Tty" || name == "std.sys.Unix" || name == "std.sys.Caps" || name == "std.sys.HostTelemetry"
+}
+
+fn check_rows(f: Fn, types: Types) fails { Refusal } {
+    for name in f.needs {
+        if f.item.name == "health" || !one_task(name) { continue }
+        let how = if name == "std.sys.Env" { "Take `l: liquid.Link` and read a variable with l.env(\"NAME\")" } else { "Use it in a plugin with its own main (see `liquid docs blood`)" }
+        fail Refusal { message: "${at(f.item)}: ${f.item.name} needs $name, which Blood allows on one task only, and tools run on several. $how" }
+    }
+    if f.needs.contains("std.os.Libc") { fail Refusal { message: "${at(f.item)}: ${f.item.name} needs std.os.Libc, which the program does not provide. Provide it inside the function: provide { std.os.Libc } { ... }" } }
+    for name in f.fails {
+        if name == "liquid.Failed" { continue }
+        let says = false
+        if types.record(name, f.item.space) is .Some(found) {
+            for field in found.fields { if field.name == "message" && field.of.name == "str" { says = true } }
+        }
+        if !says { fail Refusal { message: "${at(f.item)}: ${f.item.name} fails with $name. A tool fails with liquid.Failed, or with a struct of this plugin that has `message: str`; catch $name inside and `fail liquid.Failed { message: \"...\" }`" } }
+    }
+}
+
+/// Whether it takes only what a function that joins in is given.
+fn joining(f: Fn) -> bool {
+    for p in f.params {
+        if p.mode == "mut" || (p.of.text != "liquid.Link" && p.of.text != "liquid.Call" && p.of.text != "liquid.Joined") { return false }
+    }
+    true
+}
+
+fn check_hook(f: Fn) fails { Refusal } {
+    let returns = "()"
+    if f.returns is .Some(t) { returns = t.text.clone() }
+    let one = f.params.len() == 1
+    let name = f.item.name.clone()
+    let wanted = if name == "health" { f.params.is_empty() && returns == "()" }
+        else if name == "start" { one && f.params[0].mode.is_empty() && f.params[0].of.text == "liquid.Link" && returns == "()" }
+        else if name == "before" || name == "after" { joining(f) && (returns == "()" || returns == "str") }
+        else { one && f.params[0].mode != "mut" && f.params[0].of.text == "liquid.Old" && returns == "str" }
+    if !wanted {
+        let shape = if name == "health" { "pub fn health()" }
+            else if name == "start" { "pub fn start(l: liquid.Link)" }
+            else if name == "before" || name == "after" { "pub fn $name(l: liquid.Link, call: liquid.Call, input: liquid.Joined) -> str` (l, call and the answer may be left out). If it is a tool, give it another name. `" }
+            else { "pub fn convert(input: liquid.Old) -> str" }
+        fail Refusal { message: "${at(f.item)}: $name is what Liquid calls itself, and has to be written `$shape`" }
+    }
+}
+
+fn input_of(f: Fn, types: Types) -> Option<Struct> fails { Refusal } {
+    let how = "A tool takes any of `l: liquid.Link`, `call: liquid.Call` and one struct with @derive(std.Json), in that order"
+    let name = f.item.name.clone()
+    let next = 0u64
+    let input: Option<Struct> = .None
+    for p in f.params {
+        let kind = if p.of.text == "liquid.Link" { 1u64 } else if p.of.text == "liquid.Call" { 2u64 } else { 3u64 }
+        if kind <= next { fail Refusal { message: "${at(f.item)}: the parameter ${p.name} of $name cannot be there. $how" } }
+        next = kind
+        if kind < 3 {
+            if !p.mode.is_empty() { fail Refusal { message: "${at(f.item)}: ${p.name} of $name cannot be `${p.mode}`; write `${p.name}: ${p.of.text}`" } }
+            continue
+        }
+        let found = types.record(p.of.name, f.item.space)
+        let not_one = Refusal { message: "${at(f.item)}: $name takes ${p.of.text}, which is not a struct of this plugin or of a package it uses. $how" }
+        if !p.of.args.is_empty() { fail not_one }
+        let .Some(s) = found else { fail not_one }
+        if !derives_json(s.item) { fail Refusal { message: "${at(s.item)}: ${s.item.name} is the input of the tool $name; put @derive(std.Json) on it" } }
+        if s.item.private { fail Refusal { message: "${at(s.item)}: ${s.item.name} is the input of the tool $name, so it cannot be priv" } }
+        if s.generic { fail Refusal { message: "${at(s.item)}: ${s.item.name} is the input of the tool $name, so it cannot be generic" } }
+        input = .Some(s.clone())
+    }
+    input
+}
+
+fn derives_json(item: Item) -> bool {
+    for a in item.attrs { if a.name == "derive" && a.list.contains("std.Json") { return true } }
+    false
+}
+
+/// What the last `@std.Json(...)` that says it gives as `key`.
+fn setting(attrs: Vec<Attr>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for a in attrs {
+        if a.name == "std.Json" && a.args.lookup(key) is .Some(value) { out = .Some(value) }
+    }
+    out
+}
+
+fn is_set(attrs: Vec<Attr>, key: str) -> bool { (setting(attrs, key) ?? "") == "true" }
+
+fn lowercased(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if is_upper(c) { c + 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn uppercased(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if is_lower(c) { c - 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The words of a name, in small letters: split at `_`, at "aB", and before the last capital of "ABc".
+fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let before = if i > 0 { name.byte(i - 1) } else { 0u8 }
+        let edge = i > 0 && is_upper(c) && (is_lower(before) || is_digit(before) || (is_upper(before) && is_lower(byte_at(name, i + 1))))
+        if c == '_' || edge {
+            if i > from { out.push(lowercased(part(name, from, i))) }
+            from = if c == '_' { i + 1 } else { i }
+        }
+    }
+    if name.len() > from { out.push(lowercased(part(name, from, name.len()))) }
+    out
+}
+
+fn capital(word: str) -> str {
+    let first = char_len(word, 0)
+    "${uppercased(part(word, 0, first))}${part(word, first, word.len())}"
+}
+
+/// A name the way `rename_all` writes it.
+fn cased(name: str, rule: str) -> str {
+    let w = words(name)
+    if rule == "camelCase" {
+        let out = ""
+        for i in 0..w.len() { out.push(if i > 0 { capital(w[i]) } else { w[i].clone() }) }
+        out
+    } else if rule == "PascalCase" { std.text.join([capital(x) for x in w], "") }
+    else if rule == "snake_case" { std.text.join(w, "_") }
+    else if rule == "kebab-case" { std.text.join(w, "-") }
+    else if rule == "SCREAMING_SNAKE_CASE" { uppercased(std.text.join(w, "_")) }
+    else if rule == "lowercase" { lowercased(name) }
+    else if rule == "UPPERCASE" { uppercased(name) }
+    else { name.clone() }
+}
+
+/// The schema of a struct. `values[i]` is the schema of the property `names[i]`.
+struct Shape { names: Vec<str>, values: Vec<str>, required: Vec<str>, closed: bool }
+
+fn Shape.set(mut s: Shape, name: str, value: str) {
+    // A JavaScript object never gets a property of this name.
+    if name == "__proto__" { return }
+    for i in 0..s.names.len() {
+        if s.names[i] == name { s.values[i] = value.clone(); return }
+    }
+    s.names.push(name.clone())
+    s.values.push(value.clone())
+}
+
+/// The number a name is when JavaScript orders it as an array index.
+fn index_of(name: str) -> Option<u64> {
+    if name.is_empty() || name.len() > 10 || (name.len() > 1 && name.byte(0) == '0') { return .None }
+    let n = 0u64
+    for i in 0..name.len() {
+        if !is_digit(name.byte(i)) { return .None }
+        n = n * 10 + (name.byte(i) - '0').to_u64()
+    }
+    if n < 4294967295u64 { .Some(n) } else { .None }
+}
+
+/// As JSON.stringify writes it, where names that are numbers come first, in order of number.
+fn Shape.json(s: Shape) -> str {
+    let numbers: Vec<u64> = []
+    for name in s.names { if index_of(name) is .Some(n) { numbers.push(n) } }
+    numbers.sort()
+    let order: Vec<u64> = []
+    for n in numbers {
+        for i in 0..s.names.len() { if index_of(s.names[i]) is .Some(m) && m == n { order.push(i) } }
+    }
+    for i in 0..s.names.len() { if index_of(s.names[i]).is_none() { order.push(i) } }
+    let properties = [ "${quoted(s.names[i])}:${s.values[i]}" for i in order ]
+    let out = "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}}"
+    if !s.required.is_empty() { out.push(",\"required\":${quoted_list(s.required)}") }
+    if s.closed { out.push(",\"additionalProperties\":false") }
+    out.push("}")
+    out
+}
+
+/// `inside` holds the structs around this one, by where they are in `types`.
+fn object(s: Struct, types: Types, inside: Vec<u64>) -> Shape {
+    let out = Shape { names: [], values: [], required: [], closed: is_set(s.item.attrs, "deny_unknown_fields") }
+    let deeper = inside.clone()
+    if types.find(s.item.name, s.item.space) is .Some(me) && !deeper.contains(me) { deeper.push(me) }
+    for f in s.fields {
+        if f.of.name == "()" { continue }
+        if is_set(f.attrs, "flatten") {
+            if types.find(f.of.name, s.item.space) is .Some(i) && !deeper.contains(i) {
+                match types.all[i] {
+                    .Record(of) => {
+                        let part_of = object(of, types, deeper)
+                        for k in 0..part_of.names.len() { out.set(part_of.names[k], part_of.values[k]) }
+                        for name in part_of.required { out.required.push(name.clone()) }
+                    },
+                    _ => (),
+                }
+            }
+            continue
+        }
+        let name = ""
+        if setting(f.attrs, "rename") is .Some(renamed) {
+            name = renamed
+        } else {
+            let rule = setting(f.attrs, "rename_all")
+            if rule.is_none() { rule = setting(s.item.attrs, "rename_all") }
+            name = cased(f.name, rule ?? "")
+        }
+        let value = field(f, s, types, deeper)
+        if !f.doc.is_empty() {
+            let comma = if value == "{}" { "" } else { "," }
+            value = "${part(value, 0, value.len() - 1)}$comma\"description\":${quoted(f.doc)}}"
+        }
+        out.set(name, value)
+        if !f.has_default && f.of.name != "Option" && !is_set(f.attrs, "default") { out.required.push(name) }
+    }
+    out
+}
+
+fn field(f: Member, s: Struct, types: Types, inside: Vec<u64>) -> str {
+    if is_set(f.attrs, "raw") { return "{}" }
+    schema(f.of, s.item.space, types, inside)
+}
+
+fn is_number(name: str) -> bool {
+    let bits = part(name, 1, name.len())
+    (name.starts_with("u") || name.starts_with("i")) && (bits == "8" || bits == "16" || bits == "32" || bits == "64")
+}
+
+fn argument(t: Type, i: u64, space: str, types: Types, inside: Vec<u64>) -> str {
+    if i < t.args.len() { schema(t.args[i], space, types, inside) } else { "{}" }
+}
+
+/// What a list or a map holds. A field can be left out, but in here a missing value is written as null.
+fn held(t: Type, i: u64, space: str, types: Types, inside: Vec<u64>) -> str {
+    let one = argument(t, i, space, types, inside)
+    if i < t.args.len() && t.args[i].name == "Option" && one != "{}" { "{\"anyOf\":[$one,{\"type\":\"null\"}]}" } else { one }
+}
+
+/// `{}`, anything, for a type it cannot describe; the compiler still says when it cannot be decoded.
+fn schema(t: Type, space: str, types: Types, inside: Vec<u64>) -> str {
+    let n = t.name.clone()
+    if n == "str" { return r#"{"type":"string"}"# }
+    if n == "bool" { return r#"{"type":"boolean"}"# }
+    if is_number(n) { return if n.starts_with("u") { r#"{"type":"integer","minimum":0}"# } else { r#"{"type":"integer"}"# } }
+    if n == "f32" || n == "f64" { return r#"{"type":"number"}"# }
+    if n == "Option" || n == "Box" { return argument(t, 0, space, types, inside) }
+    if n == "Vec" || n == "[]" || n == "Set" { return "{\"type\":\"array\",\"items\":${held(t, 0, space, types, inside)}}" }
+    if n == "Map" || n == "std.OrderedMap" { return "{\"type\":\"object\",\"additionalProperties\":${held(t, 1, space, types, inside)}}" }
+    let .Some(i) = types.find(n, space) else { return "{}" }
+    match types.all[i] {
+        .Record(found) => {
+            if inside.contains(i) || inside.len() > 8 || found.generic { return r#"{"type":"object"}"# }
+            if found.fields.len() == 1 && is_set(found.item.attrs, "transparent") {
+                let around = inside.clone()
+                around.push(i)
+                field(found.fields[0], found, types, around)
+            } else {
+                object(found, types, inside).json()
+            }
+        },
+        .Choice(found) => {
+            if setting(found.item.attrs, "tag").is_some() { return "{}" }
+            for v in found.variants { if !v.plain { return "{}" } }
+            let all: Vec<str> = []
+            for v in found.variants {
+                if setting(v.attrs, "rename") is .Some(renamed) {
+                    all.push(renamed)
+                } else {
+                    let rule = setting(v.attrs, "rename_all")
+                    if rule.is_none() { rule = setting(found.item.attrs, "rename_all") }
+                    all.push(cased(v.name, rule ?? ""))
+                }
+            }
+            "{\"type\":\"string\",\"enum\":${quoted_list(all)}}"
+        },
+        .Function(_) => "{}",
+    }
+}

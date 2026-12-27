@@ -1,0 +1,158 @@
+{
+  "name": "liquid-plugins",
+  "version": 1,
+  "plugins": [
+    {
+      "name": "typescript",
+      "kind": "builder",
+      "description": "TypeScript builder plugin (bun) with JSON-RPC 2.0 kit for index.ts and server.ts plugins.",
+      "tags": ["builder", "typescript", "bun"],
+      "subpath": "typescript"
+    },
+    {
+      "name": "python",
+      "kind": "builder",
+      "description": "Python builder plugin (python3) with JSON-RPC 2.0 kit for index.py and server.py plugins.",
+      "tags": ["builder", "python"],
+      "subpath": "python"
+    },
+    {
+      "name": "blood",
+      "kind": "builder",
+      "description": "Blood native builder plugin with JSON-RPC 2.0 kit for package.blood plugins.",
+      "tags": ["builder", "blood", "native"],
+      "subpath": "blood"
+    },
+    {
+      "name": "rust",
+      "kind": "kit",
+      "description": "Zero-dependency Rust JSON-RPC 2.0 (protocolVersion 2) kit for direct Stage 0 native plugins.",
+      "tags": ["rust", "kit", "native", "stage0"],
+      "subpath": "rust"
+    },
+    {
+      "name": "handles",
+      "kind": "capability",
+      "description": "Lease and refcount registry for cross-process live objects ({ $handle, owner, instance, type, methods, shm? }).",
+      "tags": ["live-objects", "ipc", "shm", "handles"],
+      "subpath": "handles"
+    },
+    {
+      "name": "bus",
+      "kind": "capability",
+      "description": "Cordis-style scoped pub/sub topic bus with wildcard matching and auto-cleanup on liquid.plugin.ended.",
+      "tags": ["pubsub", "events", "bus", "ipc"],
+      "subpath": "bus"
+    },
+    {
+      "name": "storage",
+      "kind": "backend",
+      "description": "Keeps what the plugins save as JSON files that people can read.",
+      "tags": ["storage", "json", "backend", "state"],
+      "subpath": "storage"
+    },
+    {
+      "name": "history",
+      "kind": "backend",
+      "description": "Keeps every version of the app's source as a folder.",
+      "tags": ["history", "versions", "undo", "backend"],
+      "subpath": "history"
+    },
+    {
+      "name": "http",
+      "kind": "plugin",
+      "description": "Lets agents connect over Streamable HTTP MCP (127.0.0.1:7337/mcp).",
+      "tags": ["http", "mcp", "transport", "server"],
+      "subpath": "http"
+    },
+    {
+      "name": "web",
+      "kind": "plugin",
+      "description": "A page in the browser where a person uses the app.",
+      "tags": ["web", "ui", "browser", "html"],
+      "subpath": "web"
+    },
+    {
+      "name": "files",
+      "kind": "plugin",
+      "description": "Reads and writes files and runs programs, for the other plugins.",
+      "tags": ["files", "fs", "exec", "tools"],
+      "subpath": "files"
+    },
+    {
+      "name": "pipes",
+      "kind": "plugin",
+      "description": "Keeps JSON-RPC stdio processes (such as MCP servers) open across plugin hot-swaps.",
+      "tags": ["pipes", "stdio", "mcp", "processes"],
+      "subpath": "pipes"
+    },
+    {
+      "name": "memory",
+      "kind": "plugin",
+      "description": "Keeps verbatim agent memory entries with remember, search, around, and recent tools.",
+      "tags": ["memory", "kv", "search", "example"],
+      "subpath": "memory"
+    },
+    {
+      "name": "apply",
+      "kind": "command",
+      "description": "Editable CLI override for `liquid apply`: applies changes from a copy or patch file.",
+      "tags": ["command", "cli", "override", "global"],
+      "subpath": "apply"
+    },
+    {
+      "name": "install",
+      "kind": "command",
+      "description": "Editable CLI override for `liquid install`: installs an app from Git or registers a local folder.",
+      "tags": ["command", "cli", "override", "global"],
+      "subpath": "install"
+    },
+    {
+      "name": "list",
+      "kind": "command",
+      "description": "Editable CLI override for `liquid list`: shows installed apps, global plugins, or app plugins.",
+      "tags": ["command", "cli", "override", "global"],
+      "subpath": "list"
+    },
+    {
+      "name": "remove",
+      "kind": "command",
+      "description": "Editable CLI override for `liquid remove`: removes an app and all its data.",
+      "tags": ["command", "cli", "override", "global"],
+      "subpath": "remove"
+    },
+    {
+      "name": "run",
+      "kind": "command",
+      "description": "Editable CLI override for `liquid run`: runs an app from a Git link or invokes a tool.",
+      "tags": ["command", "cli", "override", "global"],
+      "subpath": "run"
+    },
+    {
+      "name": "uninstall",
+      "kind": "command",
+      "description": "Editable CLI override for `liquid uninstall`: removes an installed app, command link, and saved data.",
+      "tags": ["command", "cli", "override", "global"],
+      "subpath": "uninstall"
+    },
+    {
+      "name": "update",
+      "kind": "command",
+      "description": "Editable CLI override for `liquid update`: pulls upstream changes and merges local edits.",
+      "tags": ["command", "cli", "override", "global"],
+      "subpath": "update"
+    }
+  ],
+  "templates": [
+    {
+      "name": "default",
+      "description": "Self-contained stateful starter app using a direct Python JSON-RPC 2.0 plugin (zero builder).",
+      "subpath": "templates/default"
+    },
+    {
+      "name": "typescript",
+      "description": "Self-contained TypeScript starter app with bundled builder and stateful notes plugin.",
+      "subpath": "templates/typescript"
+    }
+  ]
+}

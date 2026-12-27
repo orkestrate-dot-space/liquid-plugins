@@ -1,0 +1,1 @@
+Package { name: "pipes", entry: "pipes.main", deps: [Dep { name: "liquid" }] }

@@ -1,0 +1,5 @@
+{
+  "name": "notes",
+  "description": "A self-contained TypeScript Liquid app with stateful notes.",
+  "test": ["bun", "test_smoke.ts"]
+}

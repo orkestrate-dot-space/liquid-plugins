@@ -1,0 +1,14 @@
+{
+  "description": "Cordis-style scoped pub/sub topic bus with wildcard matching and auto-cleanup on liquid.plugin.ended.",
+  "state": {
+    "bus": 1
+  },
+  "contributions": [
+    {
+      "id": "on-plugin-ended",
+      "kind": "hook",
+      "target": "liquid.plugin.ended",
+      "spec": {}
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "notes",
+  "description": "A self-contained Liquid app with stateful notes (direct Python JSON-RPC 2.0 plugin).",
+  "test": ["python3", "test_smoke.py"]
+}

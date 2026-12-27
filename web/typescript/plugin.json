@@ -1,0 +1,1 @@
+{ "single": true, "joins": { "on": ["liquid.changed", "liquid.told", "liquid.plugin.ended", "liquid.contributions.changed"] }, "description": "A page in the browser where a person uses the app, and a bridge for any UI framework to its tools." }

@@ -1,0 +1,14 @@
+{
+  "description": "Lease and refcount registry for cross-process live objects ({ $handle, owner, instance, type, methods, shm? }).",
+  "state": {
+    "handles": 1
+  },
+  "contributions": [
+    {
+      "id": "on-plugin-ended",
+      "kind": "hook",
+      "target": "liquid.plugin.ended",
+      "spec": {}
+    }
+  ]
+}

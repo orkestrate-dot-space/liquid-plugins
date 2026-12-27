@@ -1,0 +1,489 @@
+// Reads Blood source without running it: the functions, structs and enums of a package, and its package.blood.
+// It only looks at what is outside every body; the compiler checks the rest.
+namespace blood_support
+
+@derive(Copy, Eq) pub enum Kind { Id, Str, Num, Doc, P }
+pub struct Token { pub kind: Kind, pub text: str, pub line: u64 }
+
+/// A type as written: `Vec<str>` is { name: "Vec", args: [str] }. `[T; N]` is named "[]", `()` and tuples "()".
+pub struct Type { pub name: str, pub args: Vec<Type>, pub text: str }
+
+pub struct Attr { pub name: str, pub args: Map<str, str>, pub list: Vec<str> }
+pub struct Member { pub name: str, pub of: Type, pub has_default: bool, pub doc: str, pub attrs: Vec<Attr> }
+
+/// What a function, a struct and an enum have in common.
+pub struct Item { pub name: str, pub space: str, pub doc: str, pub attrs: Vec<Attr>, pub public: bool, pub private: bool, pub file: str, pub line: u64 }
+pub struct Struct { pub item: Item, pub generic: bool, pub fields: Vec<Member> }
+pub struct Variant { pub name: str, pub plain: bool, pub attrs: Vec<Attr> }
+pub struct Enum { pub item: Item, pub variants: Vec<Variant> }
+/// `mode` is "", "mut" or "move".
+pub struct Param { pub name: str, pub mode: str, pub of: Type }
+pub struct Fn { pub item: Item, pub generic: bool, pub method: bool, pub params: Vec<Param>, pub returns: Option<Type>, pub needs: Vec<str>, pub fails: Vec<str> }
+pub enum Decl { Record(Struct), Choice(Enum), Function(Fn) }
+
+// ---- tokens
+
+struct Lexer { text: str, at: u64, line: u64, out: Vec<Token> }
+
+pub fn tokens(text: str) -> Vec<Token> {
+    let l = Lexer { text: text.clone(), at: 0, line: 1, out: [] }
+    l.code(false)
+    l.out.clone()
+}
+
+fn Lexer.pass(mut l: Lexer, to: u64) {
+    while l.at < to {
+        if byte_at(l.text, l.at) == '\n' { l.line += 1 }
+        l.at += 1
+    }
+}
+
+fn Lexer.add(mut l: Lexer, kind: Kind, text: str, line: u64) { l.out.push(Token { kind, text: text.clone(), line }) }
+
+/// The `#`s and length of a raw string's opening `r#"` at the place, if one is there.
+fn Lexer.raw(l: Lexer) -> Option<(u64, u64)> {
+    let i = l.at
+    if byte_at(l.text, i) == 'b' { i += 1 }
+    if byte_at(l.text, i) != 'r' { return .None }
+    i += 1
+    let hashes = 0u64
+    while byte_at(l.text, i) == '#' { i += 1; hashes += 1 }
+    if byte_at(l.text, i) != '"' { return .None }
+    .Some((hashes, i + 1 - l.at))
+}
+
+/// Just after the character literal at the place, if one is there.
+fn Lexer.char_end(l: Lexer) -> Option<u64> {
+    let i = l.at
+    if byte_at(l.text, i) != '\'' || i + 1 >= l.text.len() { return .None }
+    let c = l.text.byte(i + 1)
+    if c == '\\' {
+        let j = i + 2
+        while j < l.text.len() && l.text.byte(j) != '\n' {
+            if j > i + 2 && l.text.byte(j) == '\'' { return .Some(j + 1) }
+            j += 1
+        }
+        if j > i + 2 && byte_at(l.text, j) == '\'' { return .Some(j + 1) }
+        return .None
+    }
+    let width = char_len(l.text, i + 1)
+    if c == '\'' || c == '\n' || width > 3 || byte_at(l.text, i + 1 + width) != '\'' { return .None }
+    .Some(i + 2 + width)
+}
+
+/// Reads code up to the `}` that closes an interpolation, or to the end.
+fn Lexer.code(mut l: Lexer, inside: bool) {
+    let depth = 0u64
+    while l.at < l.text.len() {
+        let at = l.at
+        let began = l.line
+        let c = l.text.byte(at)
+        let d = byte_at(l.text, at + 1)
+        if space_at(l.text, at) > 0 {
+            l.pass(at + space_at(l.text, at))
+        } else if c == '/' && d == '/' {
+            let end = at
+            while end < l.text.len() && l.text.byte(end) != '\n' { end += 1 }
+            if byte_at(l.text, at + 2) == '/' && byte_at(l.text, at + 3) != '/' {
+                let from = if byte_at(l.text, at + 3) == ' ' { at + 4 } else { at + 3 }
+                l.add(.Doc, part(l.text, from, end), began)
+            }
+            l.pass(end)
+        } else if l.raw() is .Some(raw) {
+            let (hashes, width) = raw
+            let close = "\""
+            for _ in 0..hashes { close.push("#") }
+            let end = l.text.find_from(close, at + width) ?? l.text.len()
+            l.add(.Str, part(l.text, at + width, end), began)
+            l.pass(end + 1 + hashes)
+        } else if c == '"' || (c == 'b' && d == '"') {
+            let bytes = c == 'b'
+            let from = if bytes { at + 1 } else { at }
+            let close = if byte_at(l.text, from + 1) == '"' && byte_at(l.text, from + 2) == '"' { "\"\"\"" } else { "\"" }
+            l.pass(from + close.len())
+            l.string(close, !bytes, began)
+        } else if l.char_end() is .Some(end) {
+            l.add(.Num, part(l.text, at, end), began)
+            l.pass(end)
+        } else if is_start(c) {
+            let from = if c == 'r' && d == '#' && is_start(byte_at(l.text, at + 2)) { at + 2 } else { at }
+            let end = word_end(l.text, from)
+            l.add(.Id, part(l.text, at, end), began)
+            l.pass(end)
+        } else if is_digit(c) {
+            let end = word_end(l.text, at)
+            if byte_at(l.text, end) == '.' && is_digit(byte_at(l.text, end + 1)) { end = word_end(l.text, end + 1) }
+            l.add(.Num, part(l.text, at, end), began)
+            l.pass(end)
+        } else {
+            let end = if (c == '-' || c == '=') && d == '>' { at + 2 } else { at + char_len(l.text, at) }
+            l.pass(end)
+            if inside && c == '{' { depth += 1 }
+            if inside && c == '}' {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            l.add(.P, part(l.text, at, end), began)
+        }
+    }
+}
+
+fn Lexer.string(mut l: Lexer, close: str, holes: bool, began: u64) {
+    let said = std.bytes.Bytes.new()
+    while l.at < l.text.len() && !starts_at(l.text, close, l.at) {
+        let c = l.text.byte(l.at)
+        let d = byte_at(l.text, l.at + 1)
+        if c == '\\' {
+            if l.at + 1 < l.text.len() { said.push_byte(if d == 'n' { '\n' } else if d == 't' { '\t' } else { d }) }
+            l.pass(l.at + 2)
+        } else if holes && c == '$' && d == '$' {
+            said.push_byte('$')
+            l.pass(l.at + 2)
+        } else if holes && c == '$' && d == '{' {
+            l.pass(l.at + 2)
+            let before = l.out.len()
+            l.code(true)
+            l.out.truncate(before)
+        } else {
+            said.push_byte(c)
+            l.pass(l.at + 1)
+        }
+    }
+    l.pass(l.at + close.len())
+    l.add(.Str, std.text.from_utf8_lossy(said.view_of()), began)
+}
+
+fn starts_at(s: str, what: str, at: u64) -> bool {
+    if at + what.len() > s.len() { return false }
+    for i in 0..what.len() { if s.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+// ---- a place in a list of tokens
+
+struct Cursor { all: Vec<Token>, file: str, at: u64 }
+
+fn Cursor.over(move all: Vec<Token>, file: str) -> Cursor { Cursor { all, file: file.clone(), at: 0 } }
+fn Cursor.more(c: Cursor) -> bool { c.at < c.all.len() }
+fn Cursor.kind_is(c: Cursor, kind: Kind) -> bool { c.more() && c.all[c.at].kind == kind }
+/// The text of the token at the place, "" at the end.
+fn Cursor.text(c: Cursor) -> str { if c.more() { c.all[c.at].text.clone() } else { "" } }
+
+fn Cursor.is_ahead(c: Cursor, text: str, ahead: u64) -> bool {
+    let i = c.at + ahead
+    i < c.all.len() && c.all[i].kind != .Str && c.all[i].kind != .Doc && c.all[i].text == text
+}
+fn Cursor.is(c: Cursor, text: str) -> bool { c.is_ahead(text, 0) }
+
+fn Cursor.eat(mut c: Cursor, text: str) -> bool {
+    if !c.is(text) { return false }
+    c.at += 1
+    true
+}
+
+fn Cursor.line(c: Cursor) -> u64 {
+    if c.all.is_empty() { return 1 }
+    c.all[std.num.min(c.at, c.all.len() - 1)].line
+}
+
+fn Cursor.wrong(c: Cursor, why: str) -> Refusal { Refusal { message: "${c.file}:${c.line()}: $why" } }
+
+fn Cursor.expect(mut c: Cursor, text: str, place: str) fails { Refusal } {
+    if !c.eat(text) { fail c.wrong("expected \"$text\" $place") }
+}
+
+fn Cursor.word(mut c: Cursor, place: str) -> str fails { Refusal } {
+    if !c.kind_is(.Id) { fail c.wrong("expected a name $place") }
+    c.at += 1
+    c.all[c.at - 1].text.clone()
+}
+
+fn Cursor.dotted(mut c: Cursor, place: str) -> str fails { Refusal } {
+    let name = c.word(place)?
+    while c.is(".") && c.at + 1 < c.all.len() && c.all[c.at + 1].kind == .Id {
+        c.at += 1
+        name.push(".")
+        name.push(c.word(place)?)
+    }
+    name
+}
+
+fn Cursor.opens(c: Cursor) -> bool { c.kind_is(.P) && is_open(c.all[c.at].text) }
+fn is_open(text: str) -> bool { text == "(" || text == "[" || text == "{" }
+fn is_close(text: str) -> bool { text == ")" || text == "]" || text == "}" }
+
+/// Passes a bracket and all that is in it, and gives what was inside.
+fn Cursor.group(mut c: Cursor) -> Vec<Token> {
+    c.at += 1
+    let depth = 1u64
+    let inside: Vec<Token> = []
+    while c.at < c.all.len() {
+        if c.all[c.at].kind == .P {
+            if is_open(c.all[c.at].text) { depth += 1 }
+            else if is_close(c.all[c.at].text) {
+                depth -= 1
+                if depth == 0 { c.at += 1; return inside }
+            }
+        }
+        inside.push(c.all[c.at].clone())
+        c.at += 1
+    }
+    inside
+}
+
+/// Passes one token, or a bracket with all that is in it.
+fn Cursor.skip(mut c: Cursor) {
+    if c.opens() { let _ = c.group() } else { c.at += 1 }
+}
+
+/// After an item of a list that ends with `end`.
+fn Cursor.separate(mut c: Cursor, end: str) fails { Refusal } {
+    if !c.eat(",") && !c.is(end) { fail c.wrong("expected \",\" or \"$end\"") }
+}
+
+fn Cursor.of_type(mut c: Cursor) -> Type fails { Refusal } {
+    let from = c.at
+    let _ = c.eat("view")
+    let name = ""
+    let args: Vec<Type> = []
+    if c.eat("(") {
+        name = "()"
+        args = c.types(")")?
+    } else if c.eat("[") {
+        name = "[]"
+        args.push(c.of_type()?)
+        if c.eat(";") { while c.more() && !c.is("]") { c.at += 1 } }
+        c.expect("]", "to close the type")?
+    } else {
+        name = c.dotted("where a type is")?
+        if c.eat("<") { args = c.types(">")? }
+    }
+    if c.eat("->") {
+        let result = c.of_type()?
+        return Type { name: "->", args: [result], text: c.written(from) }
+    }
+    Type { name, args, text: c.written(from) }
+}
+
+/// The text of the tokens passed since `from`, run together.
+fn Cursor.written(c: Cursor, from: u64) -> str {
+    let out = ""
+    for i in from..std.num.min(c.at, c.all.len()) { out.push(c.all[i].text) }
+    out
+}
+
+/// Comma-separated types, up to `end`.
+fn Cursor.types(mut c: Cursor, end: str) -> Vec<Type> fails { Refusal } {
+    let out: Vec<Type> = []
+    while c.more() && !c.eat(end) {
+        out.push(c.of_type()?)
+        c.separate(end)?
+    }
+    out
+}
+
+// ---- declarations
+
+fn attribute(mut c: Cursor) -> Attr fails { Refusal } {
+    c.at += 1
+    let attr = Attr { name: c.dotted("after @")?, args: Map.new(), list: [] }
+    if !c.is("(") { return attr }
+    let inner = Cursor.over(c.group(), c.file)
+    while inner.more() {
+        if !inner.kind_is(.Id) { inner.at += 1; continue }
+        let key = inner.dotted("in an attribute")?
+        if inner.eat(":") {
+            attr.args.insert(key, inner.text())
+        } else {
+            attr.list.push(key.clone())
+            attr.args.insert(key, "true")
+        }
+        while inner.more() && !inner.is(",") { inner.skip() }
+        inner.at += 1
+    }
+    attr
+}
+
+/// What has been read before the next declaration.
+struct Before { space: str, docs: Vec<str>, attrs: Vec<Attr>, public: bool, private: bool }
+
+fn Before.reset(mut b: Before) {
+    b.docs = []
+    b.attrs = []
+    b.public = false
+    b.private = false
+}
+
+fn Before.item(b: Before, name: str, file: str, line: u64) -> Item {
+    Item { name: name.clone(), space: b.space.clone(), doc: trimmed(std.text.join(b.docs, "\n")), attrs: b.attrs.clone(), public: b.public, private: b.private, file: file.clone(), line }
+}
+
+/// The functions, structs and enums at the top of a file.
+pub fn declarations(text: str, file: str) -> Vec<Decl> fails { Refusal } {
+    let c = Cursor.over(tokens(text), file)
+    let out: Vec<Decl> = []
+    let b = Before { space: "", docs: [], attrs: [], public: false, private: false }
+    while c.more() {
+        let line = c.line()
+        if c.kind_is(.Doc) { b.docs.push(c.text()); c.at += 1 }
+        else if c.is("@") { b.attrs.push(attribute(mut c)?) }
+        else if c.eat("pub") { b.public = true }
+        else if c.eat("priv") { b.private = true }
+        else if c.eat("namespace") { b.space = c.dotted("after namespace")?; b.reset() }
+        else if c.eat("fn") { out.push(.Function(function(mut c, b, line)?)); b.reset() }
+        else if c.eat("struct") { out.push(.Record(record(mut c, b, line)?)); b.reset() }
+        else if c.eat("enum") { out.push(.Choice(choice(mut c, b, line)?)); b.reset() }
+        else if c.eat("linear") || c.eat("unsafe") || c.eat("extern") { continue }
+        else { c.skip(); b.reset() }
+    }
+    out
+}
+
+fn function(mut c: Cursor, b: Before, line: u64) -> Fn fails { Refusal } {
+    let name = c.dotted("after fn")?
+    let out = Fn { item: b.item(name, c.file, line), generic: false, method: name.contains("."), params: [], returns: .None, needs: [], fails: [] }
+    // A method and a generic function are never tools, so the rest of them is not read.
+    if c.is("<") { out.generic = true }
+    if out.method || out.generic {
+        while c.more() && !c.is("{") { c.skip() }
+        let _ = c.group()
+        return out
+    }
+    c.expect("(", "after fn $name")?
+    while c.more() && !c.eat(")") {
+        out.params.push(parameter(mut c, name)?)
+        c.separate(")")?
+    }
+    if c.eat("->") { out.returns = .Some(c.of_type()?) }
+    while c.more() && !c.is("{") {
+        if c.eat("needs") { row(mut c, mut out.needs)? }
+        else if c.eat("fails") { row(mut c, mut out.fails)? }
+        else if c.eat("ensures") && c.is("{") { let _ = c.group() }
+        else { c.skip() }
+    }
+    let _ = c.group()
+    out
+}
+
+fn parameter(mut c: Cursor, of: str) -> Param fails { Refusal } {
+    let mode = mode_of(mut c)
+    let name = c.word("in the parameters of $of")?
+    c.expect(":", "after the parameter $name")?
+    let after = mode_of(mut c)
+    if !after.is_empty() { mode = after }
+    Param { name, mode, of: c.of_type()? }
+}
+
+fn mode_of(mut c: Cursor) -> str { if c.eat("mut") { "mut" } else if c.eat("move") { "move" } else { "" } }
+
+/// What follows `needs` or `fails`: one type, or several in braces.
+fn row(mut c: Cursor, mut out: Vec<str>) fails { Refusal } {
+    if c.eat("{") {
+        for t in c.types("}")? { out.push(t.text.clone()) }
+    } else {
+        out.push(c.of_type()?.text.clone())
+    }
+}
+
+fn record(mut c: Cursor, b: Before, line: u64) -> Struct fails { Refusal } {
+    let name = c.word("after struct")?
+    let out = Struct { item: b.item(name, c.file, line), generic: false, fields: [] }
+    if c.is("<") {
+        out.generic = true
+        while c.more() && !c.is("{") && !c.is("(") { c.at += 1 }
+    }
+    if !c.eat("{") {
+        if c.opens() { let _ = c.group() }
+        return out
+    }
+    let docs: Vec<str> = []
+    let attrs: Vec<Attr> = []
+    while c.more() && !c.eat("}") {
+        if c.kind_is(.Doc) { docs.push(c.text()); c.at += 1 }
+        else if c.is("@") { attrs.push(attribute(mut c)?) }
+        else if c.eat("pub") || c.eat("priv") || c.eat(",") { continue }
+        else {
+            let field = c.word("in the fields of $name")?
+            if field.starts_with("r#") { field = part(field, 2, field.len()) }
+            c.expect(":", "after the field $field")?
+            let of = c.of_type()?
+            let has_default = c.is("=")
+            // A default, or `where ...`, goes on to a comma or to the end of its line.
+            if has_default || c.is("where") {
+                let last = c.line()
+                while c.more() && !c.is(",") && !c.is("}") && c.line() == last {
+                    c.skip()
+                    last = c.all[std.num.min(c.at, c.all.len()) - 1].line
+                }
+            }
+            out.fields.push(Member { name: field, of, has_default, doc: trimmed(std.text.join(docs, "\n")), attrs: std.mem.take(mut attrs) })
+            docs = []
+        }
+    }
+    out
+}
+
+fn choice(mut c: Cursor, b: Before, line: u64) -> Enum fails { Refusal } {
+    let name = c.word("after enum")?
+    let out = Enum { item: b.item(name, c.file, line), variants: [] }
+    while c.more() && !c.is("{") { c.at += 1 }
+    let inner = Cursor.over(c.group(), c.file)
+    let attrs: Vec<Attr> = []
+    while inner.more() {
+        if inner.is("@") { attrs.push(attribute(mut inner)?) }
+        else if !inner.kind_is(.Id) { inner.skip() }
+        else {
+            let variant = inner.word("in an enum")?
+            let plain = !inner.is("{") && !inner.is("(")
+            if !plain { let _ = inner.group() }
+            out.variants.push(Variant { name: variant, plain, attrs: std.mem.take(mut attrs) })
+        }
+    }
+    out
+}
+
+// ---- package.blood
+
+pub struct Dep { pub name: Option<str>, pub path: Option<str> }
+/// `ffi`: it uses C.
+pub struct Manifest { pub name: str, pub entry: Option<str>, pub ffi: bool, pub deps: Vec<Dep> }
+
+pub fn manifest(text: str, file: str) -> Manifest fails { Refusal } {
+    let c = Cursor.over(tokens(text), file)
+    let out = Manifest { name: "", entry: .None, ffi: false, deps: [] }
+    c.expect("Package", "at the start")?
+    if !c.is("{") { fail c.wrong("expected \"{\" after Package") }
+    let top = Cursor.over(c.group(), file)
+    while top.more() {
+        if top.eat("name") && top.eat(":") { out.name = top.text() }
+        else if top.eat("entry") && top.eat(":") { out.entry = if top.more() { .Some(top.text()) } else { .None } }
+        else if top.is("ffi") { out.ffi = true; top.at += 1 }
+        else if top.eat("deps") && top.eat(":") && top.is("[") {
+            let list = Cursor.over(top.group(), file)
+            while list.more() {
+                if !list.is("{") { list.at += 1; continue }
+                let dep = list.group()
+                if !has_word(dep, "name") { continue }
+                let path: Option<str> = if has_word(dep, "Path") && has_word(dep, "path") { value_after(dep, "path") } else { .None }
+                out.deps.push(Dep { name: value_after(dep, "name"), path })
+            }
+        } else {
+            top.skip()
+        }
+    }
+    out
+}
+
+fn has_word(tokens: Vec<Token>, word: str) -> bool {
+    for t in tokens { if t.kind == .Id && t.text == word { return true } }
+    false
+}
+
+/// The text two tokens after the first `key`.
+fn value_after(tokens: Vec<Token>, key: str) -> Option<str> {
+    let at = 1u64
+    for i in 0..tokens.len() {
+        if tokens[i].kind == .Id && tokens[i].text == key { at = i + 2; break }
+    }
+    if at < tokens.len() { .Some(tokens[at].text.clone()) } else { .None }
+}

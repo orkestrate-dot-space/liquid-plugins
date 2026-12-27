@@ -1,0 +1,469 @@
+// Blood builder: the `pub fn`s of a plugin's server.blood are its tools. A main program is written around them and built.
+// Speaks JSON-RPC 2.0 (protocolVersion 2) and exposes the internal `blood.prepare` tool.
+namespace blood_support
+
+const MARK: str = "// Written by Liquid."
+const MAIN: str = ".liquid/main"
+
+pub struct Asked { pub dir: str, pub program: str, pub plugin_path: str, pub plugins: Vec<str> }
+
+/// A package of the app, by its folder.
+struct Found { folder: str, manifest: Manifest }
+
+struct Packages { all: Vec<Found>, folders: Map<str, u64> }
+
+fn joined(dir: str, path: str) -> str { "$dir/$path" }
+
+fn read_file(dir: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(joined(dir, path))?
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn write_file(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(joined(dir, path), text)?
+}
+
+fn walked(e: std.sys.DirEntry) -> bool { e.kind == .Dir && !e.name.starts_with(".") && e.name != "target" }
+
+/// Every package in plugins/ and lib/.
+fn packages(dir: str) -> Packages needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let out = Packages { all: [], folders: Map.new() }
+    visit_packages(dir, "plugins", mut out)?
+    visit_packages(dir, "lib", mut out)?
+    out
+}
+
+fn is_builder_manifest(dir: str, folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = joined(dir, "$folder/plugin.json")
+    if !std.sys.Fs.exists(p)? { return false }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(p)?)
+    text.contains("\"role\"") && text.contains("\"builder\"")
+}
+
+fn visit_packages(dir: str, folder: str, mut out: Packages) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    if !std.sys.Fs.exists(joined(dir, folder))? { return }
+    let entries = std.sys.Fs.list(joined(dir, folder))?
+    // Support for a language (builder plugin) is not part of the app's Blood.
+    for e in entries { if e.name == "language.json" { return } }
+    if is_builder_manifest(dir, folder)? { return }
+    for e in entries {
+        if e.name == "package.blood" {
+            let file = "$folder/package.blood"
+            out.folders.insert(folder.clone(), out.all.len())
+            out.all.push(Found { folder: folder.clone(), manifest: manifest(read_file(dir, file)?, file)? })
+        }
+    }
+    for e in entries { if walked(e) { visit_packages(dir, "$folder/${e.name}", mut out)? } }
+}
+
+/// `path` without its `.`, `..` and doubled slashes.
+fn tidy(path: str) -> str {
+    let kept: Vec<str> = []
+    for piece in path.split("/") {
+        if piece.is_empty() || piece == "." { continue }
+        if piece == ".." && !kept.is_empty() && kept[kept.len() - 1] != ".." { kept.truncate(kept.len() - 1) }
+        else { kept.push(piece.clone()) }
+    }
+    std.text.join(kept, "/")
+}
+
+fn dependency(all: Packages, p: Found, d: Dep) -> Option<u64> {
+    if d.path is .Some(path) && !path.is_empty() { return all.folders.lookup(tidy("${p.folder}/$path")) }
+    let .Some(name) = d.name else { return .None }
+    for i in 0..all.all.len() { if all.all[i].manifest.name == name { return .Some(i) } }
+    .None
+}
+
+/// These packages and all they depend on.
+fn closure(all: Packages, from: Vec<u64>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in from { visit_deps(all, i, mut found) }
+    found
+}
+
+fn visit_deps(all: Packages, i: u64, mut found: Vec<u64>) {
+    if found.contains(i) { return }
+    found.push(i)
+    for d in all.all[i].manifest.deps {
+        if dependency(all, all.all[i], d) is .Some(next) { visit_deps(all, next, mut found) }
+    }
+}
+
+/// The Blood files of a package, without those of packages inside it.
+fn files(dir: str, p: Found, all: Packages) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    visit_files(dir, p.folder, all, mut out)?
+    out
+}
+
+fn visit_files(dir: str, folder: str, all: Packages, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(joined(dir, folder))? {
+        let path = "$folder/${e.name}"
+        if e.kind == .Dir {
+            if walked(e) && !all.folders.contains(path) { visit_files(dir, path, all, mut out)? }
+        } else if e.name.ends_with(".blood") && e.name != "package.blood" {
+            out.push(path)
+        }
+    }
+}
+
+/// Puts the structs and enums of a package's own files into `types`.
+fn declare(dir: str, p: Found, all: Packages, mut types: Types) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    for f in files(dir, p, all)? {
+        for d in declarations(read_file(dir, f)?, f)? { types.add(d.clone()) }
+    }
+}
+
+fn skip_spaces(text: str, from: u64) -> u64 {
+    let i = from
+    while space_at(text, i) > 0 { i += space_at(text, i) }
+    i
+}
+
+/// Just after `word` and the whitespace that has to follow it, starting at `from`.
+fn keyword(text: str, from: u64, word: str) -> Option<u64> {
+    if !starts_at(text, word, from) { return .None }
+    let after = from + word.len()
+    if space_at(text, after) == 0 { return .None }
+    .Some(skip_spaces(text, after))
+}
+
+fn line_starts(text: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let c = text.byte(i - 1)
+    c == '\n' || c == '\r' || (i >= 3 && c >= 0xA8u8 && c <= 0xA9u8 && text.byte(i - 2) == 0x80u8 && text.byte(i - 3) == 0xE2u8)
+}
+
+/// The first `namespace x` that starts a line.
+fn namespace_of(text: str) -> Option<str> {
+    for i in 0..text.len() {
+        if !line_starts(text, i) { continue }
+        let .Some(from) = keyword(text, i, "namespace") else { continue }
+        let to = from
+        while to < text.len() && (is_word(text.byte(to)) || text.byte(to) == '.') { to += 1 }
+        if to > from { return .Some(part(text, from, to)) }
+    }
+    .None
+}
+
+/// The name in a `pub shareable extern service Name` that starts at `from`, and where it ends.
+fn service_at(text: str, from: u64) -> Option<(u64, str)> {
+    let at = skip_spaces(text, from)
+    for word in ["pub", "shareable", "extern", "service"] { at = keyword(text, at, word)? }
+    let end = word_end(text, at)
+    if end == at { return .None }
+    .Some((end, part(text, at, end)))
+}
+
+/// The C services a package declares. Only a main program may provide them, and this one is Liquid's.
+fn services(dir: str, p: Found, all: Packages, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files(dir, p, all)? {
+        let text = read_file(dir, f)?
+        let space = namespace_of(text) ?? p.manifest.name.clone()
+        let i = 0u64
+        while i < text.len() {
+            if line_starts(text, i) && service_at(text, i) is .Some(found) {
+                let (end, name) = found
+                out.push("$space.$name")
+                i = end
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+/// The package of the plugin `name` (or `plugin_path` when given).
+fn own_package(all: Packages, name: str, plugin_path: str) -> u64 fails { Refusal } {
+    let folder = if plugin_path.is_empty() { "plugins/$name" } else { plugin_path.clone() }
+    let example = "Package { name: \"$name\", deps: [Dep { name: \"liquid\" }] }"
+    let .Some(i) = all.folders.lookup(folder.clone()) else { fail Refusal { message: "$folder/package.blood is missing. Write: $example" } }
+    if all.all[i].manifest.name != name { fail Refusal { message: "$folder/package.blood: the package has to have the plugin's name: $example" } }
+    i
+}
+
+fn uses_c(all: Packages, from: u64) -> bool {
+    for i in closure(all, [from]) { if all.all[i].manifest.ffi { return true } }
+    false
+}
+
+/// Writes the main program around the plugins' functions.
+fn write_main(dir: str, all: Packages, mine: Vec<u64>, used: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let found: Vec<Plugin> = []
+    for i in mine {
+        let file = "${all.all[i].folder}/server.blood"
+        if !std.sys.Fs.exists(joined(dir, file))? { fail Refusal { message: "$file is missing: a plugin's tools are its `pub fn`s there" } }
+        let types = Types { all: [], named: Map.new() }
+        for dep in closure(all, [i]) { declare(dir, all.all[dep], all, mut types)? }
+        found.push(served(all.all[i].manifest.name, declarations(read_file(dir, file)?, file)?, types)?)
+    }
+    // The main program names the input types, which may come from any of these packages.
+    // Blood wants to be told about each one that leads to C.
+    let deps: Vec<str> = [r#"Dep { name: "liquid" }"#]
+    for i in used {
+        let allow = if uses_c(all, i) { ", allow_ffi: true" } else { "" }
+        deps.push("Dep { name: \"${all.all[i].manifest.name}\"$allow }")
+    }
+    write_file(dir, "$MAIN/package.blood", "Package { name: \"liquid_app\", entry: \"liquid_app.main\", deps: [${std.text.join(deps, ", ")}] }\n")?
+    let c_services: Vec<str> = []
+    for i in used { if all.all[i].manifest.ffi { services(dir, all.all[i], all, mut c_services)? } }
+    write_file(dir, "$MAIN/main.blood", main_of(found, c_services))?
+}
+
+/// Writes the files into `dir` and gives the answer, as JSON.
+fn prepare(asked: Asked) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let dir = asked.dir.clone()
+    let program = asked.program.clone()
+    let all = packages(dir)?
+    let mine: Vec<u64> = []
+    if asked.plugins.is_empty() {
+        mine.push(own_package(all, program.clone(), asked.plugin_path.clone())?)
+    } else {
+        for i in 0..asked.plugins.len() {
+            let pp = if i == 0 && asked.plugins.len() == 1 { asked.plugin_path.clone() } else { "" }
+            mine.push(own_package(all, asked.plugins[i].clone(), pp)?)
+        }
+    }
+    let used = closure(all, mine)
+    // A plugin may bring its own main.
+    let entry = ""
+    if !mine.is_empty() && all.all[mine[0]].manifest.entry is .Some(own) { entry = own.clone() }
+
+    for folder in [".liquid/kit", MAIN, ".liquid/bin"] { std.sys.Fs.make_dir_all(joined(dir, folder))? }
+    for f in ["package.blood", "json.blood", "link.blood"] {
+        std.sys.Fs.write(joined(dir, ".liquid/kit/$f"), std.sys.Fs.read("kit/$f")?)?
+    }
+
+    if entry.is_empty() {
+        write_main(dir, all, mine, used)?
+        entry = "liquid_app.main"
+    } else {
+        // The member is kept, as an app's own workspace.blood names it.
+        write_file(dir, "$MAIN/main.blood", "$MARK This plugin has its own main.\nnamespace liquid_app\n")?
+        write_file(dir, "$MAIN/package.blood", "Package { name: \"liquid_app\" }\n")?
+    }
+
+    let folders = [all.all[i].folder.clone() for i in used]
+    let theirs = false
+    if std.sys.Fs.exists(joined(dir, "workspace.blood"))? {
+        let text = read_file(dir, "workspace.blood")?
+        if !text.starts_with(MARK) {
+            theirs = true
+            for member in [".liquid/kit", MAIN] {
+                if !text.contains("\"$member\"") { fail Refusal { message: "workspace.blood:1: the app has its own workspace.blood, so it has to list \"$member\" among its members" } }
+            }
+        }
+    }
+    if !theirs {
+        let sorted = folders.clone()
+        sorted.sort()
+        let members: Vec<str> = [".liquid/kit"]
+        for f in sorted { members.push(f.clone()) }
+        members.push(MAIN.clone())
+        write_file(dir, "workspace.blood", "$MARK\nWorkspace { members: [${std.text.join([quoted(m) for m in members], ", ")}] }\n")?
+    }
+
+    let binary = ".liquid/bin/$program"
+    let uses = folders.clone()
+    // Also when they are not there, so that adding one is noticed.
+    uses.push("workspace.blood")
+    uses.push("package.lock")
+    let build: Vec<str> = ["blood", "build", entry.clone(), "--release", "-o", binary.clone()]
+    // A task that waits in a system call keeps its thread, so there are more than the calls that run at once.
+    "{\"build\":${quoted_list(build)},\"run\":${quoted_list([binary.clone()])},\"keep\":${quoted_list([binary.clone()])},\"uses\":${quoted_list(uses)},\"env\":{\"BLOOD_THREADS\":\"64\"}}"
+}
+
+// --- Minimal JSON-RPC 2.0 server helpers ---
+
+fn json_is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+fn json_at(s: str, i: u64, c: u8) -> bool { i < s.len() && s.byte(i) == c }
+fn json_skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && json_is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+fn json_str_end(s: str, from: u64) -> Option<u64> {
+    if !json_at(s, from, '"') { return .None }
+    let i = from + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { return .Some(i + 1) }
+        if c == '\\' { i += 2 } else { i += 1 }
+    }
+    .None
+}
+
+fn json_val_end(s: str, from: u64) -> Option<u64> {
+    let open: Vec<u8> = []
+    let i = from
+    while true {
+        i = json_skip_ws(s, i)
+        if i >= s.len() { return .None }
+        let c = s.byte(i)
+        if c == '{' {
+            i = json_skip_ws(s, i + 1)
+            if json_at(s, i, '}') { i += 1 } else {
+                open.push('{')
+                i = json_str_end(s, i)?
+                i = json_skip_ws(s, i)
+                if !json_at(s, i, ':') { return .None }
+                i += 1
+                continue
+            }
+        } else if c == '[' {
+            i = json_skip_ws(s, i + 1)
+            if json_at(s, i, ']') { i += 1 } else {
+                open.push('[')
+                continue
+            }
+        } else if c == '"' {
+            i = json_str_end(s, i)?
+        } else {
+            while i < s.len() && s.byte(i) != ',' && s.byte(i) != '}' && s.byte(i) != ']' && !json_is_ws(s.byte(i)) { i += 1 }
+        }
+        while true {
+            if open.is_empty() { return .Some(i) }
+            i = json_skip_ws(s, i)
+            let inside = open[open.len() - 1]
+            if json_at(s, i, ',') {
+                i = json_skip_ws(s, i + 1)
+                if inside == '{' {
+                    i = json_str_end(s, i)?
+                    i = json_skip_ws(s, i)
+                    if !json_at(s, i, ':') { return .None }
+                    i += 1
+                }
+                break
+            }
+            if !json_at(s, i, if inside == '{' { '}' } else { ']' }) { return .None }
+            open.truncate(open.len() - 1)
+            i += 1
+        }
+    }
+    .None
+}
+
+fn json_unquote(s: str) -> str {
+    try { std.json.decode<str>(s)? } catch { std.json.Bad { .. } => s.clone() }
+}
+
+fn json_field(s: str, key: str) -> str {
+    let i = json_skip_ws(s, 0)
+    if !json_at(s, i, '{') { return "" }
+    i = json_skip_ws(s, i + 1)
+    while json_at(s, i, '"') {
+        let .Some(ke) = json_str_end(s, i) else { break }
+        let k = json_unquote(s[i..ke].clone())
+        i = json_skip_ws(s, ke)
+        if !json_at(s, i, ':') { break }
+        let vs = json_skip_ws(s, i + 1)
+        let .Some(ve) = json_val_end(s, vs) else { break }
+        if k == key { return s[vs..ve].clone() }
+        i = json_skip_ws(s, ve)
+        if !json_at(s, i, ',') { break }
+        i = json_skip_ws(s, i + 1)
+    }
+    ""
+}
+
+fn json_str_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = json_skip_ws(s, 0)
+    if !json_at(s, i, '[') { return out }
+    i = json_skip_ws(s, i + 1)
+    while i < s.len() && !json_at(s, i, ']') {
+        let .Some(ve) = json_val_end(s, i) else { break }
+        let item = s[i..ve].clone()
+        if item.starts_with("\"") { out.push(json_unquote(item)) }
+        i = json_skip_ws(s, ve)
+        if !json_at(s, i, ',') { break }
+        i = json_skip_ws(s, i + 1)
+    }
+    out
+}
+
+struct Lines { bytes: std.bytes.Bytes, at: u64, from: u64 }
+
+fn next_line(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        while l.at < l.bytes.len() {
+            if l.bytes.view_of()[l.at] == '\n' {
+                let slice = l.bytes.view_of()[l.from..l.at]
+                let line = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(slice) }
+                l.at += 1
+                l.from = l.at
+                return .Some(line)
+            }
+            l.at += 1
+        }
+        if l.from > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(l.bytes.view_of()[l.from..l.bytes.len()])
+            l.at = rest.len()
+            l.bytes = rest
+            l.from = 0
+        }
+        let got = try { std.sys.Stdio.read_in(mut l.bytes)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0 { break }
+    }
+    .None
+}
+
+fn rpc_send(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+fn rpc_err(id: str, code: i64, why: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    rpc_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(why)}}}")?
+}
+
+const CAPABILITIES: str = r#"{"protocolVersion":2,"capabilities":{"tools":[{"name":"blood.prepare","description":"Prepare a Blood plugin to run","internal":true,"input":{"type":"object","properties":{"dir":{"type":"string"},"program":{"type":"string"},"pluginPath":{"type":"string"},"plugins":{"type":"array","items":{"type":"string"}}},"required":["dir","program"]}}]}}"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let lines = Lines { bytes: std.bytes.Bytes.new(), at: 0, from: 0 }
+        try {
+            while next_line(mut lines) is .Some(line) {
+                let t = trimmed(line)
+                if t.is_empty() { continue }
+                let id = json_field(t, "id")
+                let method = json_unquote(json_field(t, "method"))
+                if method == "initialize" {
+                    rpc_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$CAPABILITIES}")?
+                } else if method == "lifecycle/activate" {
+                    rpc_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}")?
+                } else if method == "shutdown" {
+                    if !id.is_empty() { rpc_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}")? }
+                    break
+                } else if method == "tools/call" {
+                    let params = json_field(t, "params")
+                    let name = json_unquote(json_field(params, "name"))
+                    if name == "blood.prepare" || name == "prepare" {
+                        let args = json_field(params, "arguments")
+                        let dir = json_unquote(json_field(args, "dir"))
+                        let program = json_unquote(json_field(args, "program"))
+                        let pp_raw = json_field(args, "pluginPath")
+                        let plugin_path = if pp_raw.is_empty() || pp_raw == "null" { "" } else { json_unquote(pp_raw) }
+                        let plugins_raw = json_field(args, "plugins")
+                        let plugins = if plugins_raw.is_empty() || plugins_raw == "null" { [] } else { json_str_list(plugins_raw) }
+                        try {
+                            let value = prepare(Asked { dir, program, plugin_path, plugins })?
+                            rpc_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"value\":$value}}")?
+                        } catch {
+                            Refusal { message } => rpc_err(id, -32603, message)?,
+                            std.sys.IoError { path, kind } => rpc_err(id, -32603, "$path: $kind")?,
+                        }
+                    } else {
+                        rpc_err(id, -32601, "unknown tool: $name")?
+                    }
+                } else if !id.is_empty() && !method.is_empty() {
+                    rpc_err(id, -32601, "unknown method: $method")?
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+    }
+    0u8
+}

@@ -1,0 +1,1 @@
+{ "role": "builder", "build": ["blood", "build", "blood_support.main", "--release", "-o", "bin/language"], "run": ["bin/language"], "match": ["package.blood"] }

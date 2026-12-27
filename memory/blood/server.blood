@@ -1,0 +1,63 @@
+/// Keeps things word for word and never rewrites them. The agent that asks decides what matters, when it needs it.
+namespace memory
+
+@derive(std.Json)
+struct Entry { text: str, from: str }
+
+@derive(std.Json)
+pub struct Remember { pub text: str }
+
+@derive(std.Json)
+pub struct Search { pub text: str, pub limit: Option<u64> }
+
+@derive(std.Json)
+pub struct Around { pub key: str, pub count: Option<u64> }
+
+@derive(std.Json)
+pub struct Recent { pub limit: Option<u64> }
+
+/// Keeps something for later, word for word: what happened, what was decided and why, what somebody said.
+pub fn remember(l: liquid.Link, call: liquid.Call, input: Remember) -> str needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { liquid.Failed } {
+    let json = std.json.encode<Entry>(Entry { text: input.text.clone(), from: call.from.clone() })
+    // Keys are the time, so the log stays in order. If another call took the same one, a moment later is free.
+    while true {
+        let now = std.time.utc(std.sys.Clock.wall())
+        let date = std.time.format_date(now.date)
+        let time = std.time.format_civil(now, "%H:%M:%S")
+        let part = "${1000000000u64 + now.time.nano.to_u64()}"
+        let key = "${date}T$time.${part[1..10]}"
+        if l.write_if(call, "log", key, 0, json)? { return "Kept as $key." }
+    }
+    ""
+}
+
+/// Finds what was kept, best match first. Any of the words will do, so give several; "quoted words" stay together.
+pub fn search(l: liquid.Link, call: liquid.Call, input: Search) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { liquid.Failed } {
+    let found = l.search(call, "log", input.text, input.limit ?? 10u64)?
+    show(found)
+}
+
+/// What was kept just before and after an entry that search found.
+pub fn around(l: liquid.Link, call: liquid.Call, input: Around) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { liquid.Failed } {
+    let count = (input.count ?? 5u64) + 1u64
+    let all: Vec<liquid.Kept> = []
+    for e in l.before(call, "log", input.key, count)? { if e.key != input.key { all.push(e.clone()) } }
+    for e in l.after(call, "log", input.key, count)? { all.push(e.clone()) }
+    show(all)
+}
+
+/// The last things that were kept, oldest first.
+pub fn recent(l: liquid.Link, call: liquid.Call, input: Recent) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { liquid.Failed } {
+    let found = l.before(call, "log", "", input.limit ?? 10u64)?
+    show(found)
+}
+
+fn show(found: Vec<liquid.Kept>) -> str {
+    let out = ""
+    for e in found {
+        let entry = std.json.decode<Entry>(e.value) ?? Entry { text: e.value.clone(), from: "?" }
+        if out != "" { out = "$out\n" }
+        out = "$out[${e.key}] ${entry.from}: ${entry.text}"
+    }
+    if out == "" { "Nothing found." } else { out }
+}
