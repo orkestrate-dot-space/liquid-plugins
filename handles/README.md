@@ -91,7 +91,7 @@ For high-frequency binary payloads (PTY output, audio/video frames, large blobs)
 
 ## Automatic cleanup (`liquid.plugin.ended`)
 
-Needs a Liquid and a `typescript` builder newer than 0.2.0: `APP update typescript`.
+Needs a Liquid and a `typescript` builder of 0.3.0 or newer: `APP update typescript`.
 
 A handle belongs to the running program that minted it, and a lease to the one that holds it:
 

@@ -20,7 +20,7 @@ A Cordis-style scoped pub/sub plugin built on Liquid's Level 0 primitives (`liqu
 
 ## Automatic cleanup (`liquid.plugin.ended`)
 
-Needs a Liquid and a `typescript` builder newer than 0.2.0: `APP update typescript`.
+Needs a Liquid and a `typescript` builder of 0.3.0 or newer: `APP update typescript`.
 
 A subscription belongs to the running program that made it. When that program stops, crashes or is replaced by a new version, `bus` removes its subscriptions, and what the new version subscribed to in `start()` stays. After a restart of Liquid, the ones from before are gone too. Subscribe in `start()`, and there is nothing to clean up.
 
