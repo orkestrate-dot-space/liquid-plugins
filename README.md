@@ -2,7 +2,7 @@
 
 Official companion plugin monorepo for [Liquid](https://github.com/orkestrate-dot-space/liquid).
 
-Liquid itself ships as a zero-dependency native Rust microkernel. Everything else — language builders, storage/history backends, transport adapters, live object handles, pub/sub buses, app building blocks, and editable CLI command overrides — lives here as ordinary plugins speaking JSON-RPC 2.0 (`protocolVersion: 2`).
+Liquid itself ships as a zero-dependency native Rust microkernel. Everything else — language builders, storage/history backends, transport adapters, live object handles, pub/sub buses and app building blocks — lives here as ordinary plugins speaking JSON-RPC 2.0 (`protocolVersion: 2`).
 
 ## Installing a plugin
 
@@ -18,9 +18,6 @@ APP add storage@v0.1.0
 # Explicit monorepo subpath
 APP add https://github.com/orkestrate-dot-space/liquid-plugins#handles
 APP add https://github.com/orkestrate-dot-space/liquid-plugins#handles@v0.1.0
-
-# Override a built-in CLI command globally (-g) in any language
-liquid add -g update
 ```
 
 ## Catalog
@@ -66,14 +63,6 @@ liquid add -g update
 | [`templates/typescript/`](templates/typescript/) | Self-contained TypeScript starter app with bundled builder + smoke test (`liquid init APP --template typescript`) |
 
 See [`registry.json`](registry.json) for the machine-readable catalog read by `liquid search`.
-
-### Editable CLI command overrides (for `liquid -g`)
-
-Liquid ships native Rust defaults for every CLI command so no runtime is required. Install any of these into `-g` (`apps/liquid`) to customize the command live:
-
-`apply/`, `install/`, `list/`, `remove/`, `run/`, `uninstall/`, `update/`
-
-Use `--original` on any command to bypass `-g` and run Liquid's built-in Rust implementation directly.
 
 ## Repo layout
 

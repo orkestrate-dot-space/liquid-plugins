@@ -92,55 +92,6 @@
       "description": "Keeps verbatim agent memory entries with remember, search, around, and recent tools.",
       "tags": ["memory", "kv", "search", "example"],
       "subpath": "memory"
-    },
-    {
-      "name": "apply",
-      "kind": "command",
-      "description": "Editable CLI override for `liquid apply`: applies changes from a copy or patch file.",
-      "tags": ["command", "cli", "override", "global"],
-      "subpath": "apply"
-    },
-    {
-      "name": "install",
-      "kind": "command",
-      "description": "Editable CLI override for `liquid install`: installs an app from Git or registers a local folder.",
-      "tags": ["command", "cli", "override", "global"],
-      "subpath": "install"
-    },
-    {
-      "name": "list",
-      "kind": "command",
-      "description": "Editable CLI override for `liquid list`: shows installed apps, global plugins, or app plugins.",
-      "tags": ["command", "cli", "override", "global"],
-      "subpath": "list"
-    },
-    {
-      "name": "remove",
-      "kind": "command",
-      "description": "Editable CLI override for `liquid remove`: removes an app and all its data.",
-      "tags": ["command", "cli", "override", "global"],
-      "subpath": "remove"
-    },
-    {
-      "name": "run",
-      "kind": "command",
-      "description": "Editable CLI override for `liquid run`: runs an app from a Git link or invokes a tool.",
-      "tags": ["command", "cli", "override", "global"],
-      "subpath": "run"
-    },
-    {
-      "name": "uninstall",
-      "kind": "command",
-      "description": "Editable CLI override for `liquid uninstall`: removes an installed app, command link, and saved data.",
-      "tags": ["command", "cli", "override", "global"],
-      "subpath": "uninstall"
-    },
-    {
-      "name": "update",
-      "kind": "command",
-      "description": "Editable CLI override for `liquid update`: pulls upstream changes and merges local edits.",
-      "tags": ["command", "cli", "override", "global"],
-      "subpath": "update"
     }
   ],
   "templates": [
