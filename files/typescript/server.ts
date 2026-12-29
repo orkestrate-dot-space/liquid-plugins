@@ -3,7 +3,7 @@ import { piece, stopped } from 'liquid'
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
-/** The text of a file. */
+/** The text of a file. @readonly */
 export const read = ({ path }: { path: string }) => readFile(path, 'utf8')
 
 /** Writes a file, and the folders it needs. */
@@ -12,10 +12,10 @@ export async function write({ path, text }: { path: string, text: string }) {
   await writeFile(path, text)
 }
 
-/** What is in a folder. A folder's name ends in /. */
+/** What is in a folder. A folder's name ends in /. @readonly */
 export const list = async ({ path }: { path: string }) => (await readdir(path, { withFileTypes: true })).map((e) => e.name + (e.isDirectory() ? '/' : '')).sort()
 
-/** The size of a file and when it was changed, or null when it is not there. */
+/** The size of a file and when it was changed, or null when it is not there. @readonly */
 export const about = ({ path }: { path: string }) => stat(path).then((s) => ({ bytes: s.size, changed: s.mtime.toISOString(), folder: s.isDirectory() }), () => null)
 
 /** Removes a file. A folder only with `all`. */

@@ -41,6 +41,11 @@ class state:
         return [(e["key"], e["value"]) for e in self._ask("state/search", text=text, limit=limit)]
 
 
+def read_only(tool):
+    """`@read_only` above a tool says that it changes nothing, so that an agent may use it without asking."""
+    return tool
+
+
 def call(tool, input=None, agent=None):
     """Calls a tool of another plugin, whatever its language: the one that runs, with what it holds in memory."""
     return ask(tool, input or {}, agent=agent)

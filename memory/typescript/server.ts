@@ -12,18 +12,18 @@ export async function remember({ text }: { text: string }) {
   return `Kept as ${key}.`
 }
 
-/** Finds what was kept, best match first. Any of the words will do, so give several; "quoted words" stay together. */
+/** Finds what was kept, best match first. Any of the words will do, so give several; "quoted words" stay together. @readonly */
 export async function search({ text, limit = 10 }: { text: string, limit?: number }) {
   return show(await log.search(text, limit))
 }
 
-/** What was kept just before and after an entry that search found. */
+/** What was kept just before and after an entry that search found. @readonly */
 export async function around({ key, count = 5 }: { key: string, count?: number }) {
   const [before, after] = await Promise.all([log.all({ to: key, limit: count + 1, last: true }), log.all({ from: key, limit: count + 1 })])
   return show([...before.filter((e) => e.key !== key), ...after])
 }
 
-/** The last things that were kept, oldest first. */
+/** The last things that were kept, oldest first. @readonly */
 export async function recent({ limit = 10 }: { limit?: number }) {
   return show(await log.all({ limit, last: true }))
 }

@@ -67,7 +67,7 @@ export function piece(value: unknown): void {
 
 /** The tools a plugin has only while it runs. */
 const live = new Map<string, { tool: object, run: (input: any) => unknown }>()
-export function offer(name: string, about: { description?: string, input?: object, readOnly?: boolean, internal?: boolean }, run: (input: any) => unknown): () => void {
+export function offer(name: string, about: { description?: string, input?: object, output?: object, readOnly?: boolean, internal?: boolean }, run: (input: any) => unknown): () => void {
   const full = `${me}.${name}`
   const tool = { ...about, name: full }
   live.set(full, { tool, run })

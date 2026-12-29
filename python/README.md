@@ -24,6 +24,8 @@ def add(title: str, text: str = ""):
   `bool`, `list[str]`, `dict[str, int]`, `int | None`, `Literal["a", "b"]` and a `TypedDict` in the same file. For
   Python before 3.10, begin the file with `from __future__ import annotations`. A parameter with a default may be left
   out.
+- A return type such as `-> Note`, with a `TypedDict`, tells agents what they get, and an answer has to fit it. `@read_only`
+  (`from liquid import read_only`) says that a tool changes nothing, so that an agent may use it without asking.
 - A tool returns text or anything JSON can hold. What an error says is what the agent gets, so say what to do:
   `raise ValueError("amount must be more than 0")`.
 - `state(name)` has `get(key)`, `set(key, value)`, `remove(key)`, `update(key, lambda now: (now or 0) + 1)`,
@@ -38,7 +40,7 @@ def add(title: str, text: str = ""):
 - `tell(text)` says something to everyone who is connected. `value = hook("saving", value)` lets other plugins join in
   at that point.
 - `offer("name", {"description": "..", "input": {..}}, run)` adds a tool while the plugin runs, with `input` as JSON
-  Schema, and gives a function that takes it away.
+  Schema (and `output` and `readOnly` if you like), and gives a function that takes it away.
 - A tool can also be `async def`. Each call has an event loop of its own, so what stays open between calls belongs in
   a thread.
 - To give an agent a picture, return `{"type": "image", "file": "/path/shot.png"}`.

@@ -121,7 +121,7 @@ function end(child: ChildProcess): void {
   for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy()
 }
 
-/** The processes that run, with their ids. */
+/** The processes that run, with their ids. @readonly */
 export const running = () => [...held].map(([name, h]) => ({ name, pid: h.child.pid }))
 
 const say = (h: Held, message: object): void => void h.child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')

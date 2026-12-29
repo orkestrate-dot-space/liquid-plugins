@@ -32,12 +32,14 @@ pub fn remember(l: liquid.Link, call: liquid.Call, input: Remember) -> str needs
 }
 
 /// Finds what was kept, best match first. Any of the words will do, so give several; "quoted words" stay together.
+/// @readonly
 pub fn search(l: liquid.Link, call: liquid.Call, input: Search) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { liquid.Failed } {
     let found = l.search(call, "log", input.text, input.limit ?? 10u64)?
     show(found)
 }
 
 /// What was kept just before and after an entry that search found.
+/// @readonly
 pub fn around(l: liquid.Link, call: liquid.Call, input: Around) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { liquid.Failed } {
     let count = (input.count ?? 5u64) + 1u64
     let all: Vec<liquid.Kept> = []
@@ -47,6 +49,7 @@ pub fn around(l: liquid.Link, call: liquid.Call, input: Around) -> str needs { s
 }
 
 /// The last things that were kept, oldest first.
+/// @readonly
 pub fn recent(l: liquid.Link, call: liquid.Call, input: Recent) -> str needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { liquid.Failed } {
     let found = l.before(call, "log", "", input.limit ?? 10u64)?
     show(found)

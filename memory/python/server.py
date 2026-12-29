@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from liquid import caller, state
+from liquid import caller, read_only, state
 
 log = state("log")
 
@@ -15,17 +15,20 @@ def remember(text: str):
     return f"Kept as {key}."
 
 
+@read_only
 def search(text: str, limit: int = 10):
     """Finds what was kept, best match first. Any of the words will do, so give several; "quoted words" stay together."""
     return _show(log.search(text, limit))
 
 
+@read_only
 def around(key: str, count: int = 5):
     """What was kept just before and after an entry that search found."""
     before = [e for e in log.all(end=key, limit=count + 1, last=True) if e[0] != key]
     return _show(before + log.all(start=key, limit=count + 1))
 
 
+@read_only
 def recent(limit: int = 10):
     """The last things that were kept, oldest first."""
     return _show(log.all(limit=limit, last=True))

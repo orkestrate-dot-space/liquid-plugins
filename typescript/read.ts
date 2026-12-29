@@ -1,7 +1,7 @@
 // Reads the tools of a plugin from its source: names, comments and the types of what they take. Nothing is run.
 import ts from 'typescript'
 
-export interface Tool { name: string, description: string, /** JSON Schema of an object. */ input: Record<string, any>, readOnly?: boolean }
+export interface Tool { name: string, description: string, /** JSON Schema of an object. */ input: Record<string, any>, /** The same of what it gives, when the function says so. */ output?: Record<string, any>, readOnly?: boolean }
 
 export function toolsOf(text: string, file: string, plugin: string, hooks: string[]): Tool[] {
   const src = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
@@ -42,6 +42,7 @@ export function toolsOf(text: string, file: string, plugin: string, hooks: strin
     if (t.kind === ts.SyntaxKind.BooleanKeyword) return { type: 'boolean' }
     if (ts.isArrayTypeNode(t)) return { type: 'array', items: schema(t.elementType, deep + 1) }
     if (ts.isTypeLiteralNode(t)) return object(t.members, deep)
+    if (ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword) return { type: 'null' }
     if (ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal)) return { type: 'string', enum: [t.literal.text] }
     if (ts.isUnionTypeNode(t)) {
       const parts = t.types.filter((x) => x.kind !== ts.SyntaxKind.UndefinedKeyword)
@@ -60,6 +61,15 @@ export function toolsOf(text: string, file: string, plugin: string, hooks: strin
     return {}
   }
 
+  /** The return type that is written at the function, without its promise. Nothing when it says nothing. */
+  const given = (t: ts.TypeNode | undefined): any => {
+    if (t && ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) && t.typeName.text === 'Promise') return given(t.typeArguments?.[0])
+    const s = schema(t)
+    if (s.anyOf?.every((x: any) => x.type === 'object')) return { type: 'object', ...s }
+    return Object.keys(s).length ? s : undefined
+  }
+  const reads = (n: ts.Node): boolean => ts.getJSDocCommentsAndTags(n).some((d) => ts.isJSDoc(d) && d.tags?.some((t) => t.tagName.text === 'readonly'))
+
   const tools: Tool[] = []
   const add = (name: string, fn: ts.FunctionLikeDeclaration, n: ts.Node): void => {
     if (hooks.includes(name)) return
@@ -73,7 +83,8 @@ export function toolsOf(text: string, file: string, plugin: string, hooks: strin
       input.required = input.required.filter((r: string) => !fallback.includes(r))
       if (!input.required.length) delete input.required
     }
-    tools.push({ name: `${plugin}.${name}`, description: doc(n), input })
+    const output = given(fn.type)
+    tools.push({ name: `${plugin}.${name}`, description: doc(n), input, ...(output ? { output } : {}), ...(reads(n) ? { readOnly: true } : {}) })
   }
   const exported = (n: ts.HasModifiers): boolean => !!ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
   for (const s of src.statements) {

@@ -39,6 +39,8 @@ it gives false, read again and retry. The `memory` plugin that `liquid init FOLD
   descriptions an agent reads.
 - It returns `str`, nothing, any type with `@derive(std.Json)` (or a `Vec`, number or `bool`), or
   `liquid.Raw { json }` for JSON it already has as text.
+- When it returns a struct, agents are told its fields, and the answer has to fit them. A line `/// @readonly` says that the tool
+  changes nothing, so that an agent may use it without asking.
 - `fails` names `liquid.Failed { message }`, or other structs of the plugin, or of a package it uses, that have a
   `message: str`. Write the message for the agent that reads it.
 - `needs` lists what it uses. The program provides `std.sys.Host`, `std.tasks.PoolTasks` and every
@@ -110,7 +112,7 @@ A plugin may have an `entry` in its `package.blood`. Then its own `main` runs an
 uses `liquid.Link` directly:
 
 - `liquid.Link.open()` reads Liquid's first message. `l.data` is a folder it may write to.
-- `l.ready(tools_json)` sends the tools, a JSON array of `{"name","description","input"}` (to join in, add no tool:
+- `l.ready(tools_json)` sends the tools, a JSON array of `{"name","description","input"}`, and `"output"` and `"readOnly"` if you like (to join in, add no tool:
   calls named `<plugin>.before` and `.after` come, and `call.joined()` reads them); `l.unready(why)` refuses the
   version.
 - `l.listen()` on one task reads the input. It ends the program when Liquid says stop.

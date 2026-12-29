@@ -237,7 +237,7 @@ export async function release(input: {
   return { handle: input.handle, holder, released, remaining, dropped }
 }
 
-/** List active non-expired handles, optionally filtered by owner, holder, or type. */
+/** List active non-expired handles, optionally filtered by owner, holder, or type. @readonly */
 export async function list(input: {
   owner?: string
   holder?: string

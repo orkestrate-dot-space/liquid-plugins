@@ -182,7 +182,8 @@ def piece(value):
 
 
 def offer(name, about, run):
-    """A tool that is there only while the plugin runs. `about` has `description` and `input`, a JSON Schema; `run` gets the input by name.
+    """A tool that is there only while the plugin runs. `about` has `description` and `input`, a JSON Schema, and may have
+    `output`, the same of what it gives, and `readOnly`; `run` gets the input by name.
     Gives a function that takes it away."""
     full = f"{me}.{name}"
     tool = {**about, "name": full}

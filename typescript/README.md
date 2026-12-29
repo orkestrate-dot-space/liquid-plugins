@@ -19,7 +19,10 @@ export async function add({ title, text }: { title: string, /** Markdown. */ tex
   fields are what an agent reads.
 - **Schema extractor (`read.ts`) rules:** Parameter types must be defined in the same file (no imported types).
   Supported types: `string`, `number`, `boolean`, arrays (`T[]` / `Array<T>`), object literals / `interface`s,
-  string-literal unions (`'a' | 'b'`), and `Record<K, V>`. Unsupported types fall back to `{}`.
+  string-literal unions (`'a' | 'b'`), `null`, and `Record<K, V>`. Unsupported types fall back to `{}`.
+- A return type written at the function, such as `Promise<Note>`, tells agents what they get, and an answer has to fit it. It follows
+  the same rules, and MCP has room only for objects: return `{ notes: [...] }` rather than a bare list if scripts should know its type.
+- `@readonly` in the comment of a function says that it changes nothing, so that an agent may use it without asking.
 - It returns text or anything JSON can hold. An error's message is what the agent gets, so say what to do.
 - `state(name)` has `get`, `set`, `update(key, now => next)`, `remove`, `all` and `search`. Use `update` when the new
   value depends on the old one: calls run at the same time. `all({ from, to, limit, last })` gives a part, by key;
@@ -34,8 +37,8 @@ export async function add({ title, text }: { title: string, /** Markdown. */ tex
   waits any more.
 - `tell(text)` says something to everyone who is connected. `await hook('saving', value)` lets other plugins join in
   at that point sequentially (transforming the value). `emit('saved', value)` broadcasts non-blockingly without waiting.
-- `offer('name', { description, input }, run)` adds a tool while the plugin runs, with `input` as JSON Schema, and
-  returns a function that removes it. Use it for tools you only know about at that point, such as those of a server
+- `offer('name', { description, input }, run)` adds a tool while the plugin runs, with `input` as JSON Schema
+  (and `output` and `readOnly` if you like), and returns a function that removes it. Use it for tools you only know about at that point, such as those of a server
   the plugin connects to.
 - To give an agent a picture, return `{ type: 'image', file: '/path/shot.png' }`.
 - Settings and keys: `process.env.NAME`, from the `.env` files that `liquid docs` tells of.

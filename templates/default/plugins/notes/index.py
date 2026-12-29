@@ -46,6 +46,7 @@ TOOLS = [
     {
         "name": "notes.get",
         "description": "Get a saved note by key.",
+        "readOnly": True,
         "input": {
             "type": "object",
             "properties": {
@@ -57,6 +58,7 @@ TOOLS = [
     {
         "name": "notes.list",
         "description": "List all saved notes.",
+        "readOnly": True,
         "input": {"type": "object", "properties": {}},
     },
 ]

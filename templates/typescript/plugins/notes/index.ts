@@ -8,12 +8,12 @@ export async function save({ key, text }: { key: string, text: string }): Promis
   return `Saved ${key}.`
 }
 
-/** Get a saved note by key. */
+/** Get a saved note by key. @readonly */
 export async function get({ key }: { key: string }): Promise<string | null> {
   return (await notes.get(key)) ?? null
 }
 
-/** List all saved notes. */
+/** List all saved notes. @readonly */
 export async function list(): Promise<{ key: string, value: string }[]> {
   return await notes.all()
 }

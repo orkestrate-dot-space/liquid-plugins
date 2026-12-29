@@ -69,7 +69,14 @@ fn tool_of(plugin: str, f: Fn, types: Types) -> Tool fails { Refusal } {
     let schema = r#"{"type":"object","properties":{}}"#
     if input is .Some(s) { schema = object(s, types, []).json() }
     let name = "$plugin.${f.item.name}"
-    let json = "{\"name\":${quoted(name)},\"description\":${quoted(f.item.doc)},\"input\":$schema}"
+    // A line `@readonly` in its comment says that it changes nothing.
+    let doc: Vec<str> = []
+    let more = ""
+    for line in f.item.doc.split("\n") { if trimmed(line) == "@readonly" { more = ",\"readOnly\":true" } else { doc.push(line.clone()) } }
+    if f.returns is .Some(t) && t.args.is_empty() && types.record(t.name, f.item.space) is .Some(s) && derives_json(s.item) && !s.generic {
+        more.push(",\"output\":${object(s, types, []).json()}")
+    }
+    let json = "{\"name\":${quoted(name)},\"description\":${quoted(trimmed(std.text.join(doc, "\n")))},\"input\":$schema$more}"
     Tool { name, json, func: f.clone(), input }
 }
 

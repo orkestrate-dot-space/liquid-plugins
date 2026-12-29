@@ -43,7 +43,9 @@ def tools_of(text, file, plugin, joins_on):
             properties[arg.arg] = {**schema(arg.annotation, named), **({"description": about[arg.arg]} if arg.arg in about else {})}
             if default is None:
                 required.append(arg.arg)
-        tools.append({"name": f"{plugin}.{n.name}", "description": words, "input": {"type": "object", "properties": properties, "required": required, **({} if a.kwarg else {"additionalProperties": False})}})
+        gives = schema(n.returns, named) if n.returns else {}
+        reads = any(getattr(d, "id", getattr(d, "attr", "")) == "read_only" for d in n.decorator_list)
+        tools.append({"name": f"{plugin}.{n.name}", "description": words, **({"output": gives} if gives else {}), **({"readOnly": True} if reads else {}), "input": {"type": "object", "properties": properties, "required": required, **({} if a.kwarg else {"additionalProperties": False})}})
     return tools
 
 

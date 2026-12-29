@@ -158,7 +158,7 @@ export async function publish(input: {
   return { topic: input.topic, matched: matches.length, delivered, failed, removedOnce }
 }
 
-/** List active topic patterns and their subscriber counts. */
+/** List active topic patterns and their subscriber counts. @readonly */
 export async function topics(input: {
   prefix?: string
 } = {}): Promise<{ topics: { topic: string, count: number, subscribers: { id: string, plugin: string, tool: string, once?: boolean }[] }[] }> {
