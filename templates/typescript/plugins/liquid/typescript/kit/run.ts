@@ -82,10 +82,16 @@ export function offer(name: string, about: { description?: string, input?: objec
 
 let me = ''
 let files = ''
+let appFolder = ''
 /** A folder of the plugin's own, for files. It stays through changes and restarts, and is copied when the app is. */
 export function folder(): string {
   if (!files) throw new Error('folder() is known from health() and start() on, not at the top of the file')
   return files
+}
+/** The app's source folder (for resolving files outside plugins/, such as examples/ or scripts/). */
+export function appDir(): string {
+  if (!appFolder) throw new Error('appDir() is known from health() and start() on (requires Liquid passing appDir in initialize)')
+  return appFolder
 }
 
 const text = (e: unknown): string => (e instanceof Error ? e.message : String(e))
@@ -135,6 +141,7 @@ export async function run(plugins: Record<string, Record<string, any>>, tools: {
       }
       if (params.plugin) me = params.plugin
       files = params.dataDir ?? ''
+      appFolder = params.appDir ?? ''
       try {
         for (const p of Object.values(plugins)) await p.health?.()
         reply(m.id, {

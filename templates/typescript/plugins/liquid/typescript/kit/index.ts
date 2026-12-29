@@ -1,6 +1,6 @@
 // What a plugin can ask Liquid for (JSON-RPC 2.0, protocolVersion 2).
 import { ask, current, notify, request } from './run.ts'
-export { RpcError, folder, notify, offer, piece, request } from './run.ts'
+export { RpcError, appDir, folder, notify, offer, piece, request } from './run.ts'
 
 export interface State<T> {
   get(key: string): Promise<T | undefined>

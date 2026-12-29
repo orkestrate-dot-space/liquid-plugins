@@ -1,6 +1,6 @@
 # Writing plugins in TypeScript
 
-The functions that a plugin exports from `server.ts` are its tools. Put code that other plugins import in other files,
+The functions that a plugin exports from `index.ts` or `server.ts` are its tools. Put code that other plugins import in other files,
 or in `lib/`. They get a copy of it, not the variables of the running plugin.
 
 ```ts
@@ -17,19 +17,23 @@ export async function add({ title, text }: { title: string, /** Markdown. */ tex
 
 - A tool takes one object, whose type is written in the same file, or nothing. Comments on the function and on its
   fields are what an agent reads.
+- **Schema extractor (`read.ts`) rules:** Parameter types must be defined in the same file (no imported types).
+  Supported types: `string`, `number`, `boolean`, arrays (`T[]` / `Array<T>`), object literals / `interface`s,
+  string-literal unions (`'a' | 'b'`), and `Record<K, V>`. Unsupported types fall back to `{}`.
 - It returns text or anything JSON can hold. An error's message is what the agent gets, so say what to do.
 - `state(name)` has `get`, `set`, `update(key, now => next)`, `remove`, `all` and `search`. Use `update` when the new
   value depends on the old one: calls run at the same time. `all({ from, to, limit, last })` gives a part, by key;
   `search('some words', 20)` the entries that have any of them, best match first.
 - `step(name, work)` is one step of long work. `call('other.tool', input)` calls another plugin, in any language.
-  `caller()` says who called. `folder()` is a folder of the plugin's own, for files.
+  `caller()` says who called. `folder()` is a folder of the plugin's own, for files. `appDir()` is the app's source
+  folder, for resolving files outside `plugins/` (such as `examples/`).
 - A tool can give its answer in pieces: write it as `async function*` and `yield` each. The answer is what it returns,
   or else all pieces together. `for await (const part of pieces('model.say', { text }))` reads them from another
   plugin, and leaving the loop stops that call.
 - `stopped()` is an `AbortSignal` for the call that is running: `fetch(url, { signal: stopped() })` ends when nobody
   waits any more.
 - `tell(text)` says something to everyone who is connected. `await hook('saving', value)` lets other plugins join in
-  at that point.
+  at that point sequentially (transforming the value). `emit('saved', value)` broadcasts non-blockingly without waiting.
 - `offer('name', { description, input }, run)` adds a tool while the plugin runs, with `input` as JSON Schema, and
   returns a function that removes it. Use it for tools you only know about at that point, such as those of a server
   the plugin connects to.
