@@ -19,6 +19,9 @@ first. Without it, Liquid searches the result of `list`.
 compares it before switching over. If anything is missing or different, or the load fails for another reason,
 everything stays where it was. The same happens when you change this plugin, replace it with another, or remove it.
 
+Each load also asks this plugin to keep a copy of everything saved, for `--restore-state`: in the states `.snapshots/1`,
+`.snapshots/2` and so on, one for each version, for the newest 50.
+
 After the move, Liquid deletes its own copy, and none of it can be read from `liquid.db`. So if this plugin loses
 data, it is gone.
 
