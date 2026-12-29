@@ -19,7 +19,7 @@ one = threading.Lock()
 offering = threading.Lock()
 
 
-class RpcError(Exception):
+class RpcError(RuntimeError):
     def __init__(self, code, message, data=None):
         super().__init__(message)
         self.code = code
@@ -115,11 +115,12 @@ def result_of(id, m):
         err = m["error"]
         code = err.get("code", -32603) if isinstance(err, dict) else -32603
         msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        data = err.get("data") if isinstance(err, dict) else None
         if code == -32001 or str(msg).endswith("it was stopped"):
             raise Stopped(msg)
         if code == -32002:
             raise Moved(msg)
-        raise RuntimeError(msg)
+        raise RpcError(code, msg, data)
     return m.get("result") or {}
 
 
