@@ -12,12 +12,12 @@ APP add storage
 APP add handles
 APP add bus
 
-# Pin to a tag, branch, or commit
-APP add storage@v0.1.0
+# In the exact version of a commit. These plugins have no version numbers: each changes on its own
+APP add storage@47df78f
 
 # Explicit monorepo subpath
 APP add https://github.com/orkestrate-dot-space/liquid-plugins#handles
-APP add https://github.com/orkestrate-dot-space/liquid-plugins#handles@v0.1.0
+APP add https://github.com/orkestrate-dot-space/liquid-plugins#handles@47df78f
 ```
 
 ## Catalog
