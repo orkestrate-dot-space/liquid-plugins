@@ -12,7 +12,7 @@ export class RpcError extends Error {
   }
 }
 
-interface Now { id: number, from?: string, progressToken?: string | number, stop: AbortController }
+interface Now { id: number, from?: string, instanceId?: string, progressToken?: string | number, stop: AbortController }
 const running = new AsyncLocalStorage<Now>()
 export const current = (): Now | undefined => running.getStore()
 
@@ -185,7 +185,7 @@ export async function run(plugins: Record<string, Record<string, any>>, tools: {
       const [plugin, fn] = dot >= 0 ? [fullName.slice(0, dot), fullName.slice(dot + 1)] : [me, fullName]
       const meta = params._meta ?? {}
       // Known from the start, because it can be stopped before it begins.
-      const now: Now = { id: m.id, from: meta.from, progressToken: meta.progressToken, stop: new AbortController() }
+      const now: Now = { id: m.id, from: meta.from, instanceId: meta.instanceId, progressToken: meta.progressToken, stop: new AbortController() }
       calls.set(m.id, now)
       try {
         if (fn !== 'convert') await started       // the plugins set themselves up first

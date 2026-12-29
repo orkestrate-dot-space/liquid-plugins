@@ -1,6 +1,7 @@
 // Cordis-style scoped pub/sub plugin for Liquid.
 // Subscriptions are automatically cleaned up when a plugin exits, crashes, or swaps (liquid.plugin.ended).
-import { call, caller, state } from 'liquid'
+import * as liquid from 'liquid'
+import { call, caller, inspect, state } from 'liquid'
 import { randomUUID } from 'node:crypto'
 
 export interface Subscription {
@@ -8,12 +9,31 @@ export interface Subscription {
   topic: string
   plugin: string
   instance?: string
+  /** The running program that made it, if a plugin did. */
+  by?: string
   tool: string
   once?: boolean
   createdAt: number
 }
 
 const subs = state<Subscription>('bus')
+const ended = new Set<string>()
+/** Not in the TypeScript builder of 0.2.0, which an app may still have. Then it works, and cleans up nothing. */
+const callerInstance = (): string | undefined => liquid.callerInstance?.()
+
+/** Removes what these programs subscribed to. */
+async function forget(gone: (by: string) => boolean, rows: { key: string, value: Subscription }[]): Promise<number> {
+  const theirs = rows.filter(({ value }) => value.by && gone(value.by))
+  for (const { key } of theirs) await subs.remove(key)
+  return theirs.length
+}
+
+/** Nobody says so when a program ends while Liquid or this plugin is not running. */
+export async function start(): Promise<void> {
+  const rows = await subs.all()      // before asking what runs, so that whoever made one of these is on the list, or gone
+  const runs = new Set((await inspect()).programs.filter((p) => p.running).map((p) => p.instanceId))
+  await forget((by) => !runs.has(by), rows)
+}
 
 /** Match exact topic, single-segment wildcard (*), or multi-segment wildcard (**). */
 function topicMatches(pattern: string, topic: string): boolean {
@@ -50,12 +70,15 @@ export async function subscribe(input: {
     throw new Error('bus.subscribe requires topic and tool')
   }
   const plugin = input.plugin ?? caller()
+  const by = callerInstance()
+  if (by && ended.has(by)) throw new Error('the plugin that subscribes has ended')
   const id = `sub_${randomUUID().replace(/-/g, '').slice(0, 12)}`
   const record: Subscription = {
     id,
     topic: input.topic,
     plugin,
     ...(input.instance ? { instance: input.instance } : {}),
+    ...(by ? { by } : {}),
     tool: input.tool,
     ...(input.once ? { once: true } : {}),
     createdAt: Date.now(),
@@ -153,20 +176,9 @@ export async function topics(input: {
   return { topics: out }
 }
 
-/** Automatically remove all subscriptions owned by a plugin instance that ended or reloaded. */
+/** Removes the subscriptions of a program that ended. A new version of the same plugin keeps its own. */
 export async function on({ hook, value }: { hook: string, value: any }): Promise<any> {
   if (hook !== 'liquid.plugin.ended') return value
-  const endedPlugin: string | undefined = value?.plugin ?? value?.name
-  const endedInstance: string | undefined = value?.instance ?? value?.instanceId
-  if (!endedPlugin) return value
-
-  const rows = await subs.all()
-  let removed = 0
-  for (const { key, value: sub } of rows) {
-    if (sub.plugin !== endedPlugin) continue
-    if (endedInstance && sub.instance && sub.instance !== endedInstance) continue
-    await subs.remove(key)
-    removed += 1
-  }
-  return { ...(value ?? {}), busSubscriptionsRemoved: removed }
+  ended.add(value.instanceId)
+  return { ...value, busSubscriptionsRemoved: await forget((by) => by === value.instanceId, await subs.all()) }
 }

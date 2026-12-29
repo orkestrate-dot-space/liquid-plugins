@@ -25,7 +25,7 @@ export async function add({ title, text }: { title: string, /** Markdown. */ tex
   value depends on the old one: calls run at the same time. `all({ from, to, limit, last })` gives a part, by key;
   `search('some words', 20)` the entries that have any of them, best match first.
 - `step(name, work)` is one step of long work. `call('other.tool', input)` calls another plugin, in any language.
-  `caller()` says who called. `folder()` is a folder of the plugin's own, for files. `appDir()` is the app's source
+  `caller()` says who called, and `callerInstance()` which running program of a plugin did, if one did. `folder()` is a folder of the plugin's own, for files. `appDir()` is the app's source
   folder, for resolving files outside `plugins/` (such as `examples/`).
 - A tool can give its answer in pieces: write it as `async function*` and `yield` each. The answer is what it returns,
   or else all pieces together. `for await (const part of pieces('model.say', { text }))` reads them from another

@@ -97,6 +97,9 @@ export const inspect = (): Promise<{ programs: any[], calls: any[], contribution
 /** Who made the call that is running: one agent's connection, or "cli". */
 export const caller = (): string => current()?.from ?? 'app'
 
+/** The running program that made the call, if a plugin did. `liquid.plugin.ended` names it when it ends, and `inspect` lists those that run. */
+export const callerInstance = (): string | undefined => current()?.instanceId
+
 /**
  * One step of long work. Its result is kept, so after a change or a crash the work goes on with the next step instead of
  * starting over. A step that was cut off runs again, so give anything outside the app the same key each time.

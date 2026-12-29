@@ -19,7 +19,7 @@ A pure Liquid plugin (**0 core LOC**) that tracks leases and reference counts fo
 |---|---|
 | `$handle` | Unique opaque handle ID |
 | `owner` | Name of the plugin that owns the live resource |
-| `instance` | Specific process instance ID of `owner` (prevents stale calls after owner restarts) |
+| `instance` | The owner's own name for its running program or session |
 | `type` | Human/agent-readable type label |
 | `methods` | Methods exposed via `<owner>.__handle_call` |
 | `shm` | Optional `/dev/shm` path for zero-copy bulk data (see below) |
@@ -91,7 +91,13 @@ For high-frequency binary payloads (PTY output, audio/video frames, large blobs)
 
 ## Automatic cleanup (`liquid.plugin.ended`)
 
-`handles` subscribes to `liquid.plugin.ended`:
+Needs a Liquid and a `typescript` builder newer than 0.2.0: `APP update typescript`.
 
-- **Owner exits / crashes / reloads**: all handles belonging to that `(owner, instance)` are automatically deleted.
-- **Holder exits / crashes / reloads**: all leases held by that `(holder, instance)` are automatically released; if a handle's refcount hits 0, it is deleted and `<owner>.__handle_drop` is called best-effort.
+A handle belongs to the running program that minted it, and a lease to the one that holds it:
+
+- **The one that minted it** stops, crashes or is replaced: the handle is deleted. What a new version minted stays.
+- **One that holds it** stops, crashes or is replaced: its leases are let go, and the others keep theirs. When none is left, the handle is deleted and `<owner>.__handle_drop` is called best-effort.
+
+After a restart of Liquid, all of that is gone too. What an agent or the command line minted or holds stays until it is released or its `ttlMs` passes. `owner`, `instance`, `holder` and `holderInstance` are labels, for calls and for finding a handle.
+
+`handles.release` from a plugin lets go of that plugin's own leases. To let go of another program's, name its `holder`.

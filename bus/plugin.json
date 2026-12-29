@@ -3,12 +3,5 @@
   "state": {
     "bus": 1
   },
-  "contributions": [
-    {
-      "id": "on-plugin-ended",
-      "kind": "hook",
-      "target": "liquid.plugin.ended",
-      "spec": {}
-    }
-  ]
+  "joins": { "on": ["liquid.plugin.ended"] }
 }

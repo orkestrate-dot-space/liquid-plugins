@@ -20,7 +20,11 @@ A Cordis-style scoped pub/sub plugin built on Liquid's Level 0 primitives (`liqu
 
 ## Automatic cleanup (`liquid.plugin.ended`)
 
-`bus` subscribes to `liquid.plugin.ended`. When a plugin instance stops, crashes, or reloads, every subscription registered under that `(plugin, instance)` is removed automatically — preventing dead-subscriber errors and leaked listeners across hot-swaps.
+Needs a Liquid and a `typescript` builder newer than 0.2.0: `APP update typescript`.
+
+A subscription belongs to the running program that made it. When that program stops, crashes or is replaced by a new version, `bus` removes its subscriptions, and what the new version subscribed to in `start()` stays. After a restart of Liquid, the ones from before are gone too. Subscribe in `start()`, and there is nothing to clean up.
+
+What an agent or the command line subscribed to stays until `bus.unsubscribe`. `plugin` and `instance` are only labels to find a subscription by.
 
 ## High-frequency streaming note
 
