@@ -4,6 +4,7 @@
 //
 // Any change in this folder closes every process, so what can be anywhere else should be.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { stopped } from 'liquid'
 
 /** A message to send before anyone else may use the process. With `seconds` it is a request, and its answer is waited for. */
 interface First { method: string, params?: unknown, seconds?: number }
@@ -14,14 +15,13 @@ const held = new Map<string, Held>()
  * Starts a process that speaks JSON-RPC, one message per line, unless one with this name runs. Gives {pid, fresh, first}; fresh is
  * false when it ran already. The messages in first are sent before anyone else can use the process, and their answers are in
  * the result; one with seconds is a request, one without needs no answer. When one fails, the process is closed. For
- * environment variables, begin the command with env and KEY=VALUE.
+ * environment variables, use env: unlike the command, they are not in the list of processes that other users see.
  */
-export async function open({ name, command, cwd, first }: { name: string, command: string[], cwd: string, first?: First[] }) {
+export async function open({ name, command, cwd, env, first }: { name: string, command: string[], cwd: string, env?: Record<string, string>, first?: First[] }) {
   if (!name) throw new Error('a process needs a name')
   const there = held.get(name)
   if (there) return { first: await there.greeted, pid: there.child.pid, fresh: false }
-  if (held.size >= 32) throw new Error('there is room for 32 processes, and all is taken')
-  const child = spawn(command[0]!, command.slice(1), { cwd, stdio: 'pipe' })
+  const child = spawn(command[0]!, command.slice(1), { cwd, stdio: 'pipe', env: { ...process.env, ...env } })
   const h: Held = { greeted: Promise.resolve([]), child, waiting: new Map(), errors: '', next: 0 }
   held.set(name, h)
   let left: string[] = []
@@ -72,21 +72,28 @@ async function ready(name: string): Promise<Held | undefined> {
 
 /**
  * Sends a request and gives the answer as it came ({result} or {error}), {late: {id, why}} when it took too long, or
- * {gone: {sent, why}} when the process is not there.
+ * {gone: {sent, why}} when the process is not there. Without seconds it waits as long as it takes. When the caller stops
+ * waiting, the process is sent the message that cancel names, with the id of the request, as MCP servers want it.
  */
-export async function ask({ name, method, seconds, params }: { name: string, method: string, seconds: number, params: unknown }) {
+export async function ask({ name, method, seconds, params, cancel }: { name: string, method: string, seconds?: number, params: unknown, cancel?: string }) {
   const h = await ready(name)
   if (!h) return { gone: { sent: false, why: `${name} is not running` } }
-  return request(h, method, params, seconds)
+  return request(h, method, params, seconds, cancel)
 }
 
-function request(h: Held, method: string, params: unknown, seconds: number): Promise<object> {
+function request(h: Held, method: string, params: unknown, seconds?: number, cancel?: string): Promise<object> {
   const id = ++h.next
+  const signal = cancel ? stopped() : undefined      // setting up a process serves everyone, not only who asked first
   return new Promise<object>((done) => {
-    const answer = (a: object): void => { clearTimeout(timer); h.waiting.delete(id); done(a) }
-    const timer = setTimeout(() => answer({ late: { id, why: `no answer within ${seconds} s${lastWords(h)}` } }), seconds * 1000)
+    const answer = (a: object): void => { clearTimeout(timer); signal?.removeEventListener('abort', leave); h.waiting.delete(id); done(a) }
+    const drop = (why: string): void => { if (cancel) say(h, { method: cancel, params: { requestId: id, reason: why } }); answer({ late: { id, why } }) }
+    const leave = (): void => drop('the caller stopped waiting')
+    // A timer cannot be longer than 24 days: more than that is no limit.
+    const timer = seconds !== undefined && seconds * 1000 < 2 ** 31 ? setTimeout(() => drop(`no answer within ${seconds} s${lastWords(h)}`), seconds * 1000) : undefined
+    signal?.addEventListener('abort', leave, { once: true })
     h.waiting.set(id, answer)
     say(h, { id, method, params })
+    if (signal?.aborted) leave()      // it stopped waiting while the process was being set up
   })
 }
 

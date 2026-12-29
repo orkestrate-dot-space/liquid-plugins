@@ -4,10 +4,9 @@
 ///
 /// Any change in this folder closes every process, so what can be anywhere else should be.
 ///
-/// Each process belongs to one task (`hold`). A few tasks (`work`) take the calls and pass them to it.
+/// Each process belongs to one task (`hold`), which `more` starts. A few tasks (`work`) take the calls and pass them to it.
 namespace pipes
 
-const SLOTS: u64 = 32
 const WORKERS: u64 = 4
 
 /// A message to send before anyone else may use the process. With `seconds` it is a request, and its answer is waited for.
@@ -20,14 +19,23 @@ pub struct First {
 }
 
 @derive(std.Json)
-pub struct Open { pub name: str, pub command: Vec<str>, pub cwd: str, pub first: Option<Vec<First>> }
+pub struct Open {
+    pub name: str
+    pub command: Vec<str>
+    pub cwd: str
+    /// Set for the process, over what this one has.
+    pub env: Option<Map<str, str>>
+    pub first: Option<Vec<First>>
+}
 
 @derive(std.Json)
 pub struct Ask {
     pub name: str
     pub method: str
-    /// Give up after this long.
-    pub seconds: u64
+    /// Give up after this long. Without it, wait as long as it takes.
+    pub seconds: Option<u64>
+    /// The message that tells the process to stop working on it.
+    pub cancel: Option<str>
     @std.Json(raw)
     pub params: str
 }
@@ -48,19 +56,31 @@ enum What { Open(Open), Ask(Ask), Tell(Tell), Close }
 struct Order { id: u64, name: str, what: What }
 
 struct Info { name: str, pid: u64 }
-struct Board { infos: Vec<std.sync.Mutex<Info>>, inbox: Vec<std.sync.Channel<Order>>, table: std.sync.Mutex<u64> }
+/// A place for one process, and the orders for it. It is used again when the process is gone.
+struct Slot { info: Info, inbox: std.sync.Sink<Order> }
+/// A place that needs a task.
+struct New { at: u64, inbox: std.sync.Channel<Order> }
+/// `vars` is the environment of this process, which only the main task may read.
+struct Board { slots: std.sync.Mutex<Vec<Slot>>, fresh: std.sync.Channel<New>, wanted: std.sync.Channel<u64>, vars: Map<str, str> }
 
-struct Pending { seq: u64, id: u64, until: u64, seconds: u64 }
+/// `until` is 0 for one that waits as long as it takes.
+struct Pending { seq: u64, id: u64, until: u64, seconds: u64, cancel: Option<str> }
 
 fn quote(text: str) -> str { std.json.encode<str>(text.clone()) }
 
-fn find(b: Board, name: str) -> Option<u64> needs { std.tasks.Tasks } {
-    for at in 0..SLOTS {
-        let same = false
-        b.infos[at].with { mut i => same = i.name == name }
-        if same { return .Some(at) }
+fn find(slots: Vec<Slot>, name: str) -> Option<u64> {
+    for at in 0..slots.len() {
+        if slots[at].info.name == name { return .Some(at) }
     }
     .None
+}
+
+/// The environment of this process with the given values over it, as `KEY=VALUE`.
+fn environment(vars: Map<str, str>, env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    vars.for_each(|k, v| { if !env.contains(k) { out.push("$k=$v") } })
+    env.for_each(|k, v| { out.push("$k=$v") })
+    out
 }
 
 /// Bytes read from the process that do not make a whole line yet, and what it last wrote on stderr.
@@ -166,7 +186,7 @@ fn refuse(l: liquid.Link, order: Order) needs { std.sys.Stdio, std.sys.Process, 
 struct Greeting { why: str, answers: Vec<str>, seq: u64 }
 
 /// `waiting` gets the orders that came meanwhile. A close among them ends the greeting.
-fn greet(l: liquid.Link, b: Board, at: u64, name: str, mut child: std.sys.IoChild, mut s: Stream, first: Vec<First>, mut waiting: Vec<Order>) -> Greeting needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+fn greet(l: liquid.Link, b: Board, inbox: std.sync.Channel<Order>, name: str, mut child: std.sys.IoChild, mut s: Stream, first: Vec<First>, mut waiting: Vec<Order>) -> Greeting needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let g = Greeting { why: "", answers: [], seq: 0 }
     for m in first {
         if !g.why.is_empty() { break }
@@ -179,7 +199,7 @@ fn greet(l: liquid.Link, b: Board, at: u64, name: str, mut child: std.sys.IoChil
         let until = std.perf.now_ns() + seconds * 1000000000u64
         let answered = false
         while !answered && g.why.is_empty() {
-            while b.inbox[at].try_recv() is .Ok(order) {
+            while inbox.try_recv() is .Ok(order) {
                 if order.name != name { elsewhere(l, b, order); continue }
                 if order.what is .Close { g.why = "it was closed before it answered ${m.method}" }
                 waiting.push(move order)
@@ -204,15 +224,15 @@ fn greet(l: liquid.Link, b: Board, at: u64, name: str, mut child: std.sys.IoChil
 
 /// Gives a slot back. Whoever opens the name after this starts a new process.
 fn free_slot(b: Board, at: u64) needs { std.tasks.Tasks } {
-    b.table.with { mut _n => b.infos[at].with { mut i => i = Info { name: "", pid: 0 } } }
+    b.slots.with { mut all => all[at].info = Info { name: "", pid: 0 } }
 }
 
 /// Fails the opens that waited for a process that did not come up, and gives its slot back.
-fn give_up(l: liquid.Link, b: Board, at: u64, id: u64, name: str, why: str, move waiting: Vec<Order>) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+fn give_up(l: liquid.Link, b: Board, at: u64, inbox: std.sync.Channel<Order>, id: u64, name: str, why: str, move waiting: Vec<Order>) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     // Taken and freed in one step, so that every open either waits here and fails, or starts afresh.
-    b.table.with { mut _n =>
-        while b.inbox[at].try_recv() is .Ok(order) { waiting.push(move order) }
-        b.infos[at].with { mut i => i = Info { name: "", pid: 0 } }
+    b.slots.with { mut all =>
+        while inbox.try_recv() is .Ok(order) { waiting.push(move order) }
+        all[at].info = Info { name: "", pid: 0 }
     }
     l.fail(id, why)
     for order in waiting {
@@ -225,28 +245,29 @@ fn give_up(l: liquid.Link, b: Board, at: u64, id: u64, name: str, why: str, move
 }
 
 /// One process, from its start to its end.
-fn live(l: liquid.Link, b: Board, at: u64, id: u64, open: Open) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+fn live(l: liquid.Link, b: Board, at: u64, inbox: std.sync.Channel<Order>, id: u64, open: Open) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let argv: Vec<str> = []
     for word in open.command { argv.push(word.clone()) }
     let cmd = std.sys.argv_command(argv)
     cmd.cwd = open.cwd.clone()
+    if open.env is .Some(env) { cmd.env = .Some(environment(b.vars, env)) }
     let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
     let child = match move started {
         .Ok(c) => c,
-        .Err(e) => return give_up(l, b, at, id, open.name, "it could not be started: $e", []),
+        .Err(e) => return give_up(l, b, at, inbox, id, open.name, "it could not be started: $e", []),
     }
     let pid = child.pid().to_u64()
     let s = Stream { bytes: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new() }
     let hello: Vec<First> = []
     if open.first is .Some(messages) { for m in messages { hello.push(m.clone()) } }
     let waiting: Vec<Order> = []
-    let greeting = greet(l, b, at, open.name, mut child, mut s, hello, mut waiting)
+    let greeting = greet(l, b, inbox, open.name, mut child, mut s, hello, mut waiting)
     if !greeting.why.is_empty() {
         child.abort()
-        return give_up(l, b, at, id, open.name, greeting.why, move waiting)
+        return give_up(l, b, at, inbox, id, open.name, greeting.why, move waiting)
     }
     let first = "[${std.text.join(greeting.answers, ",")}]"
-    b.infos[at].with { mut i => i.pid = pid }
+    b.slots.with { mut all => all[at].info.pid = pid }
     l.reply(id, "{\"pid\":$pid,\"fresh\":true,\"first\":$first}")
 
     let pending: Vec<Pending> = []
@@ -257,12 +278,12 @@ fn live(l: liquid.Link, b: Board, at: u64, id: u64, open: Open) needs { std.sys.
         // What came during the greeting goes first.
         let queued = std.mem.take(mut waiting)
         if queued.is_empty() && pending.is_empty() {
-            match b.inbox[at].recv_timeout(50000000u64) {
+            match inbox.recv_timeout(50000000u64) {
                 .Ok(order) => queued.push(move order),
                 .Err(_) => {},
             }
         }
-        while b.inbox[at].try_recv() is .Ok(order) { queued.push(move order) }
+        while inbox.try_recv() is .Ok(order) { queued.push(move order) }
         for order in queued {
             if order.name == open.name && order.what is .Close && !why.is_empty() { closing.push(order.id); continue }
             if order.name != open.name || !why.is_empty() { elsewhere(l, b, order); continue }
@@ -275,7 +296,10 @@ fn live(l: liquid.Link, b: Board, at: u64, id: u64, open: Open) needs { std.sys.
                 },
                 .Ask(m) => {
                     seq += 1
-                    pending.push(Pending { seq, id: order.id, seconds: m.seconds, until: std.perf.now_ns() + m.seconds * 1000000000u64 })
+                    let seconds = m.seconds ?? 0u64
+                    // Longer than thirty years is no limit.
+                    let until = if m.seconds is .None || seconds > 1000000000u64 { 0u64 } else { std.perf.now_ns() + seconds * 1000000000u64 }
+                    pending.push(Pending { seq, id: order.id, seconds, until, cancel: m.cancel.clone() })
                     if !say(mut child, "{\"jsonrpc\":\"2.0\",\"id\":$seq,\"method\":${quote(m.method)},\"params\":${m.params}}") {
                         why = "${exit_text(mut child)}${tail(s)}"
                     }
@@ -298,9 +322,15 @@ fn live(l: liquid.Link, b: Board, at: u64, id: u64, open: Open) needs { std.sys.
         let now = std.perf.now_ns()
         let i = 0u64
         while i < pending.len() {
-            if pending[i].until > now { i += 1; continue }
+            let late = pending[i].until != 0 && pending[i].until <= now
+            let left = pending[i].cancel is .Some(_) && l.stopped(liquid.Call { id: pending[i].id, ..liquid.Call.none() })
+            if !late && !left { i += 1; continue }
             let p = try { std.Vec.swap_remove(mut pending, i)? } catch { std.NotFound { .. } => break }
-            l.reply(p.id, "{\"late\":{\"id\":${p.seq},\"why\":${quote("no answer within ${p.seconds} s${tail(s)}")}}}")
+            let reason = if left { "the caller stopped waiting" } else { "no answer within ${p.seconds} s${tail(s)}" }
+            if p.cancel is .Some(method) {
+                let _ = say(mut child, "{\"jsonrpc\":\"2.0\",\"method\":${quote(method)},\"params\":{\"requestId\":${p.seq},\"reason\":${quote(reason)}}}")
+            }
+            l.reply(p.id, "{\"late\":{\"id\":${p.seq},\"why\":${quote(reason)}}}")
         }
     }
     free_slot(b, at)
@@ -309,18 +339,33 @@ fn live(l: liquid.Link, b: Board, at: u64, id: u64, open: Open) needs { std.sys.
     for id in closing { l.reply(id, "null") }
 }
 
-fn hold(l: liquid.Link, b: Board, at: u64) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+/// Takes a new place, and every process that gets it.
+fn hold(l: liquid.Link, b: Board) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let New { at, inbox } = try { b.fresh.recv()? } catch { std.sync.ChannelClosed { .. } => return }
     while true {
-        let order = try { b.inbox[at].recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let order = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match order.what {
             .Open(open) => {
                 // The slot may have been given back while this was on its way.
                 let mine = false
-                b.infos[at].with { mut i => mine = i.name == open.name }
-                if mine { live(l, b, at, order.id, open) } else { elsewhere(l, b, order) }
+                b.slots.with { mut all => mine = all[at].info.name == open.name }
+                if mine { live(l, b, at, inbox, order.id, open) } else { elsewhere(l, b, order) }
             },
             _ => refuse(l, order),
         }
+    }
+    std.sync.Channel.release(move inbox)
+}
+
+/// Starts a task for every new place.
+fn more(l: liquid.Link, b: Board) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let holders = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while true {
+            let _ = try { b.wanted.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            holders.push_linear(fork { hold(l, b) })
+        }
+        for h in move holders { std.tasks.Task.join_ok(move h) }
     }
 }
 
@@ -335,30 +380,40 @@ fn input_of<T: std.Json>(l: liquid.Link, call: liquid.Call) -> Option<T> needs {
 
 /// Passes an order to the task that has the process, or says that there is none.
 fn pass(l: liquid.Link, b: Board, move order: Order) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    let chosen: Option<u64> = .None
-    // Under the table's lock, so that it cannot get ahead of the open that claimed the slot.
-    b.table.with { mut _n => chosen = find(b, order.name) }
-    match chosen {
-        .Some(at) => { let _ = b.inbox[at].send(move order) },
-        .None => refuse(l, order),
+    // Under the lock, so that it cannot get ahead of the open that claimed the slot.
+    let lost: Option<Order> = .None
+    b.slots.with { mut all =>
+        if find(all, order.name) is .Some(at) { let _ = all[at].inbox.send(move order) } else { lost = .Some(move order) }
     }
+    if move lost is .Some(order) { refuse(l, order) }
+}
+
+fn drop_place(move place: New) {
+    let New { at: _, inbox } = move place
+    std.sync.Channel.release(move inbox)
 }
 
 fn open_one(l: liquid.Link, b: Board, id: u64, move input: Open) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     if input.name.is_empty() { l.fail(id, "a process needs a name"); return }
     let name = input.name.clone()
     let order = Order { id, name: name.clone(), what: .Open(move input) }
-    let full = false
     // The slot is claimed and the order is in it in one step, so whatever finds the name comes after.
-    b.table.with { mut _n =>
-        let chosen = find(b, name)
-        if chosen is .None {
-            chosen = find(b, "")
-            if chosen is .Some(at) { b.infos[at].with { mut i => i.name = name.clone() } }
+    b.slots.with { mut all =>
+        let at = all.len()
+        if find(all, name) is .Some(there) { at = there }
+        else if find(all, "") is .Some(empty) { at = empty; all[at].info.name = name.clone() }
+        else {
+            let inbox = std.sync.Channel<Order>.new(0)
+            all.push_linear(Slot { info: Info { name: name.clone(), pid: 0 }, inbox: inbox.sink() })
+            match b.fresh.send(New { at, inbox: move inbox }) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => drop_place(move item),
+                .Err(.Closed { item }) => drop_place(move item),
+            }
+            let _ = b.wanted.send(at)
         }
-        if chosen is .Some(at) { let _ = b.inbox[at].send(move order) } else { full = true }
+        let _ = all[at].inbox.send(move order)
     }
-    if full { l.fail(id, "there is room for $SLOTS processes, and all is taken") }
 }
 
 /// An order for a process that is not in this slot any more. To open it, it gets a new one.
@@ -387,8 +442,10 @@ fn work(l: liquid.Link, b: Board) needs { std.sys.Stdio, std.sys.Process, std.ta
             pass(l, b, Order { id: call.id, name: input.name.clone(), what: .Close })
         } else if call.tool == "pipes.running" {
             let all: Vec<str> = []
-            for at in 0..SLOTS {
-                b.infos[at].with { mut i => if i.pid != 0 { all.push("{\"name\":${quote(i.name)},\"pid\":${i.pid}}") } }
+            b.slots.with { mut slots =>
+                for slot in slots {
+                    if slot.info.pid != 0 { all.push("{\"name\":${quote(slot.info.name)},\"pid\":${slot.info.pid}}") }
+                }
             }
             l.reply(call.id, "[${std.text.join(all, ",")}]")
         } else {
@@ -398,8 +455,8 @@ fn work(l: liquid.Link, b: Board) needs { std.sys.Stdio, std.sys.Process, std.ta
 }
 
 const TOOLS: str = r#"[
-{"name":"pipes.open","description":"Starts a process that speaks JSON-RPC, one message per line, unless one with this name runs. Gives {pid, fresh, first}; fresh is false when it ran already. The messages in first are sent before anyone else can use the process, and their answers are in the result; one with seconds is a request, one without needs no answer. When one fails, the process is closed. For environment variables, begin the command with env and KEY=VALUE.","input":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"first":{"type":"array","items":{"type":"object","properties":{"method":{"type":"string"},"params":{},"seconds":{"type":"integer"}},"required":["method"]}}},"required":["name","command","cwd"]}},
-{"name":"pipes.ask","description":"Sends a request and gives the answer as it came ({result} or {error}), {late: {id, why}} when it took too long, or {gone: {sent, why}} when the process is not there.","input":{"type":"object","properties":{"name":{"type":"string"},"method":{"type":"string"},"seconds":{"type":"integer"},"params":{}},"required":["name","method","seconds","params"]}},
+{"name":"pipes.open","description":"Starts a process that speaks JSON-RPC, one message per line, unless one with this name runs. Gives {pid, fresh, first}; fresh is false when it ran already. The messages in first are sent before anyone else can use the process, and their answers are in the result; one with seconds is a request, one without needs no answer. When one fails, the process is closed. For environment variables, use env: unlike the command, they are not in the list of processes that other users see.","input":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}},"first":{"type":"array","items":{"type":"object","properties":{"method":{"type":"string"},"params":{},"seconds":{"type":"integer"}},"required":["method"]}}},"required":["name","command","cwd"]}},
+{"name":"pipes.ask","description":"Sends a request and gives the answer as it came ({result} or {error}), {late: {id, why}} when it took too long, or {gone: {sent, why}} when the process is not there. Without seconds it waits as long as it takes. When the caller stops waiting, the process is sent the message that cancel names, with the id of the request, as MCP servers want it.","input":{"type":"object","properties":{"name":{"type":"string"},"method":{"type":"string"},"seconds":{"type":"integer"},"params":{},"cancel":{"type":"string"}},"required":["name","method","params"]}},
 {"name":"pipes.tell","description":"Sends a message that has no answer.","input":{"type":"object","properties":{"name":{"type":"string"},"method":{"type":"string"},"params":{}},"required":["name","method","params"]}},
 {"name":"pipes.close","description":"Ends a process.","input":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
 {"name":"pipes.running","description":"The processes that run, with their ids.","input":{"type":"object","properties":{}},"readOnly":true}]"#
@@ -407,25 +464,24 @@ const TOOLS: str = r#"[
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let l = liquid.Link.open()
-        let infos: Vec<std.sync.Mutex<Info>> = []
-        let inbox: Vec<std.sync.Channel<Order>> = []
-        for _ in 0..SLOTS {
-            infos.push(std.sync.Mutex.new(Info { name: "", pid: 0 }))
-            inbox.push(std.sync.Channel<Order>.new(0))
-        }
-        let b = Board { infos: move infos, inbox: move inbox, table: std.sync.Mutex.new(0u64) }
+        let vars = Map<str, str>.new()
+        for (k, v) in std.sys.Env.vars() { vars.insert(k.clone(), v.clone()) }
+        let b = Board { slots: std.sync.Mutex.new(std.Vec.new_linear<Slot>()), fresh: std.sync.Channel<New>.new(0), wanted: std.sync.Channel<u64>.new(0), vars: move vars }
         l.ready(TOOLS)
         scope {
-            let holders = [fork { hold(l, b, at) } for at in 0..SLOTS]
+            let starter = fork { more(l, b) }
             let workers = [fork { work(l, b) } for _ in 0..WORKERS]
             l.listen()
             for w in move workers { std.tasks.Task.join_ok(move w) }
-            for h in move holders { std.tasks.Task.join_ok(move h) }
+            std.tasks.Task.join_ok(move starter)
         }
-        let Board { infos, inbox, table } = move b
-        for info in move infos { let _ = std.sync.Mutex.into_inner(move info) }
-        for channel in move inbox { std.sync.Channel.release(move channel) }
-        let _ = std.sync.Mutex.into_inner(move table)
+        let Board { slots, fresh, wanted, vars: _ } = move b
+        std.Vec.drain_with(std.sync.Mutex.into_inner(move slots)) { move slot =>
+            let Slot { info: _, inbox } = move slot
+            std.sync.Sink.release(move inbox)
+        }
+        std.sync.Channel.close_drain(move fresh) { move place => drop_place(move place) }
+        std.sync.Channel.release(move wanted)
         l.close()
     }
 }

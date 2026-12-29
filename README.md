@@ -54,7 +54,7 @@ app too (`APP add typescript`), so that it has all it needs on another computer.
 | [`http/`](http/) | TypeScript | Streamable HTTP MCP transport (`127.0.0.1:7337/mcp`) |
 | [`web/`](web/) | TypeScript | Browser UI for interacting with an app |
 | [`files/`](files/) | TypeScript | Read/write files and run helper programs |
-| [`pipes/`](pipes/) | TypeScript, Blood | Pipe/stream composition examples |
+| [`pipes/`](pipes/) | TypeScript, Blood | Keeps processes such as MCP servers running while the plugins that use them change |
 | [`memory/`](memory/) | TypeScript, Python, Blood | Key/value memory examples across languages |
 
 ### Kits & Starter Templates

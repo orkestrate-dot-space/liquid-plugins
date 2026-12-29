@@ -6,8 +6,8 @@ MCP servers do. It only passes messages on, so every other plugin can change whi
 
 | Tool | Input | What it gives |
 |---|---|---|
-| `pipes.open` | `name`, `command` (a list), `cwd`, `first` (messages, optional) | `{pid, fresh, first}`. `fresh` is false when one with this name ran already; `first` has the answers to the first messages |
-| `pipes.ask` | `name`, `method`, `params`, `seconds` | the whole answer, with `result` or `error`; `{late: {id, why}}` after `seconds`; or `{gone: {sent, why}}` when the process is not there or stopped. `sent`: it may have got the message |
+| `pipes.open` | `name`, `command` (a list), `cwd`, `env` (optional), `first` (messages, optional) | `{pid, fresh, first}`. `fresh` is false when one with this name ran already; `first` has the answers to the first messages |
+| `pipes.ask` | `name`, `method`, `params`, `seconds` (optional), `cancel` (optional: the message that tells the process to stop working on it) | the whole answer, with `result` or `error`; `{late: {id, why}}` after `seconds`; or `{gone: {sent, why}}` when the process is not there or stopped. `sent`: it may have got the message |
 | `pipes.tell` | `name`, `method`, `params` | nothing, or `gone`. For a message that has no answer |
 | `pipes.close` | `name` | nothing. Kills the process and everything it started, even while it is being set up |
 | `pipes.running` | nothing | `[{name, pid}]` |
@@ -16,10 +16,9 @@ MCP servers do. It only passes messages on, so every other plugin can change whi
   it starts. One with `seconds` is a request; one without expects no answer. Nobody can use the process until they are
   answered. If one fails, the process is closed and `open` says why. Call `open` before each use: it does nothing when
   the process is already running.
-- At most 32 processes can be open at once.
 - Put everything else in another plugin: how to set up a server, what to do when it is slow or gone, and which servers
   there are.
-- Environment variables: begin the command with `env`, as in `["env", "KEY=value", "npx", "some-server"]`.
+- Environment variables go in `env`. In the command, other users of the computer could read them in the list of processes.
 - It answers a `ping` from a process, refuses its other requests, and drops its notifications.
 - Changing `pipes` itself closes every process.
 - These tools can start any program. `mcp` in `liquid.json` keeps them out of an agent's sight.
