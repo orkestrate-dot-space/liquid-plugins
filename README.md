@@ -46,6 +46,9 @@ APP add https://github.com/orkestrate-dot-space/liquid-plugins#handles@v0.1.0
 
 ### App building blocks
 
+The TypeScript ones need [Bun](https://bun.sh), and so do `handles`, `bus`, `storage` and `history`. Add the builder to the
+app too (`APP add typescript`), so that it has all it needs on another computer.
+
 | Plugin | Languages | What it does |
 |---|---|---|
 | [`http/`](http/) | TypeScript | Streamable HTTP MCP transport (`127.0.0.1:7337/mcp`) |
